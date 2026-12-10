@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         漫畫 AI 翻譯（Gemini）
 // @namespace    manga-ai-translate
-// @version      2.2.4
+// @version      2.2.5
 // @description  把漫畫圖片裡的日文翻成繁體中文，直接蓋在對話框上
 // @match        *://*/*
 // @grant        GM.xmlHttpRequest
@@ -394,7 +394,7 @@
     const label = new Int32Array(w * h); // 0 = 還沒處理
     const regions = [null];
     const queue = new Int32Array(w * h);
-    const LIMIT = w * h * 0.15;
+    const LIMIT = w * h * 0.3;
 
     // 從一個白色像素往外填滿，得到整塊相連的白色區域
     function flood(start) {
@@ -486,12 +486,16 @@
       const bw = r.maxX - r.minX + 1, bh = r.maxY - r.minY + 1;
       const seen = new Uint8Array(bw * bh);
       const stack = [];
-      let opened = 0;
+      let opened = 0, hx0 = 0, hy0 = 0, hx1 = 0, hy1 = 0;
       const open = (x, y) => {
         const j = y * bw + x;
         if (seen[j] || label[(r.minY + y) * w + r.minX + x] === id) return;
         seen[j] = 1;
         opened++;
+        if (x < hx0) hx0 = x;
+        if (x > hx1) hx1 = x;
+        if (y < hy0) hy0 = y;
+        if (y > hy1) hy1 = y;
         stack.push(j);
       };
       const fill = () => {
@@ -515,27 +519,39 @@
         if (x === 0 || y === 0 || x === bw - 1 || y === bh - 1 || seen[y * bw + x - 1] || seen[y * bw + x + 1] || seen[(y - 1) * bw + x] || seen[(y + 1) * bw + x]) per++;
       }
       // 一個個的洞；太小的（1、2 個像素）通常是網點或雜訊，不是字
-      let holes = 0, textHoles = 0, holeArea = 0;
+      // 被區域包住的部分（字、陰影）裡有多少黑色、灰色；框外的背景不算
+      let inDark = 0, inMid = 0;
+      for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) {
+        if (seen[y * bw + x] || label[(r.minY + y) * w + r.minX + x] === id) continue;
+        const g = gray[(r.minY + y) * w + r.minX + x];
+        if (g < 128) inDark++; else if (g < 215) inMid++;
+      }
+      // 像字的洞：不能太小（雜點），也不能又細又長或太大（線條、圖案）
+      let holes = 0, textHoles = 0, glyphs = 0, holeArea = 0;
       for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) {
         if (seen[y * bw + x] || label[(r.minY + y) * w + r.minX + x] === id) continue;
         const before = opened;
+        hx0 = hx1 = x; hy0 = hy1 = y;
         open(x, y);
         fill();
         const size = opened - before;
         holes++;
         holeArea += size;
         if (size >= 3) textHoles++;
+        const hw = hx1 - hx0 + 1, hh = hy1 - hy0 + 1;
+        if (size >= 3 && Math.max(hw, hh) <= 24 && Math.max(hw, hh) <= Math.min(hw, hh) * 4) glyphs++;
       }
       const rectPer = 2 * (bw + bh);
       return {
-        holes, textHoles, holeRatio: holeArea / Math.max(1, r.n + holeArea),
+        holes, textHoles, glyphs, holeRatio: holeArea / Math.max(1, r.n + holeArea),
+        inDark: inDark / Math.max(1, r.n + holeArea), inMid: inMid / Math.max(1, r.n + holeArea),
         jagged: (per * per * bw * bh) / (Math.max(1, bw * bh - outside) * rectPer * rectPer),
       };
     }
 
     // 篩出像對話框的區域：大小適中、大部分是白色、中間有字
     const cands = [];
-    const minArea = w * h * 0.002, maxArea = w * h * 0.15;
+    const minArea = w * h * 0.002, maxArea = w * h * 0.3;
     for (let id = 1; id < regions.length; id++) {
       const r = regions[id];
       if (r.bad) continue;
@@ -543,24 +559,15 @@
       if (area < minArea || area > maxArea || bw < 12 || bh < 12) continue;
       const fill = r.n / area;
       if (fill < 0.45) continue;
-      let dark = 0, mid = 0, tot = 0;
-      for (let y = Math.round(r.minY + bh * 0.15); y <= r.maxY - bh * 0.15; y++) {
-        for (let x = Math.round(r.minX + bw * 0.15); x <= r.maxX - bw * 0.15; x++) {
-          tot++;
-          const g = gray[y * w + x];
-          if (g < 128) dark++;
-          else if (g < 215) mid++;
-        }
-      }
-      const ratio = tot ? dark / tot : 0;
-      if (ratio < 0.02 || ratio > 0.45) continue;
-      // 對話框裡是白底黑字，灰色只有字的邊緣一點點；臉、背景這類畫出來的白色區域有大量灰色的陰影和網點
-      if (tot && mid / tot > 0.1 && mid > dark * 1.5) continue;
-      // 字會在白色區域裡留下一個個被白色包圍的「洞」；頭髮、衣服的反光、細長縫隙這類區域幾乎沒有
       const hs = holesOf(id, r);
-      // 字會留下夠大的洞，而且洞大多是字；空白牆壁、網點背景只有一堆 1、2 個像素的雜點
-      // （半透明的對話框看得到後面的線條，雜點很多，但字的洞夠多就算）
-      if (hs.textHoles < 2 || (hs.textHoles < 6 && hs.textHoles < hs.holes * 0.5) || hs.holeRatio < 0.022) continue;
+      // 中間的黑色不能太多（大片黑色是頭髮、衣服，不是字）。只看區域本身和被它包住的部分，框外的背景不算
+      if (hs.inDark > 0.45) continue;
+      // 對話框裡是白底黑字，灰色只有字的邊緣一點點；臉、背景這類畫出來的白色區域有大量灰色的陰影和網點
+      if (hs.inMid > 0.1 && hs.inMid > hs.inDark * 1.5) continue;
+      // 字會留下像字的洞（不太小、不細長），而且洞大多是字；
+      // 牆壁、門板、衣服的皺褶這類區域，洞多半是雜點或線條
+      // （半透明的對話框看得到後面的線條，雜點很多，但像字的洞夠多就算）
+      if (hs.glyphs < 2 || (hs.glyphs < 20 && hs.glyphs < hs.holes * 0.6) || hs.holeRatio < 0.022) continue;
       // 輪廓太曲折的是頭髮、臉或分格背景，不是對話框
       // （小的方形旁白框除外：貼著框線的字會在輪廓上咬出缺口，但四個角還是完整的；整格分格背景太大，不算）
       if (hs.jagged > 1.7 && !(shapeOf(id) === 'rect' && area < w * h * 0.05)) continue;
