@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         漫畫 AI 翻譯（Gemini）
 // @namespace    manga-ai-translate
-// @version      2.6.0
+// @version      2.6.1
 // @description  把漫畫圖片裡的日文翻成繁體中文，直接蓋在對話框上
 // @match        *://*/*
 // @require      https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort.webgpu.min.js
@@ -81,6 +81,11 @@
       cursor:pointer;-webkit-tap-highlight-color:transparent}
     #mt-menu button.mt-on{background:#2f6fde}
     #mt-menu .mt-label{font-size:13px;opacity:.7;margin-top:4px}
+    #mt-menu .mt-numrow{align-items:center}
+    #mt-menu .mt-numrow input[type=range]{flex:1;min-width:0;margin:0;accent-color:#2f6fde}
+    #mt-menu .mt-numrow input[type=number]{all:unset;box-sizing:border-box;width:58px;padding:7px 6px;border-radius:8px;
+      background:rgba(255,255,255,.12);color:#fff;text-align:center;font:15px/1.2 -apple-system,sans-serif}
+    #mt-menu .mt-numrow button{flex:0 0 auto;padding:7px 10px}
     #mt-toast{position:fixed;left:50%;bottom:calc(env(safe-area-inset-bottom,0px) + 160px);transform:translateX(-50%);
       max-width:80vw;background:rgba(0,0,0,.85);color:#fff;font:15px/1.4 -apple-system,"PingFang TC",sans-serif;
       padding:10px 14px;border-radius:12px;z-index:2147483647;text-align:center;white-space:pre-line;pointer-events:none;
@@ -1172,8 +1177,12 @@
   // ---------- 按鈕大小與位置 ----------
   const SIZES = [['小', 0.8], ['中', 1], ['大', 1.3], ['特大', 1.6]];
   const DETECTORS = [['AI 模型', 'ai'], ['規則', 'rules']];
-  const CTD_SCORES = [['多框一點', 0.25], ['標準', 0.4], ['少框一點', 0.55]];
-  const CTD_NMS = [['併成一個', 0.2], ['標準', 0.35], ['都留下', 0.5]];
+  // AI 找字的數字設定：[設定名稱, 標準值]，範圍 0.01～0.99
+  const CTD_PARAMS = { ctdScore: 0.4, ctdNms: 0.35 };
+  const numRow = (key) => `<div class="mt-row mt-numrow">
+        <input type="range" min="0.01" max="0.99" step="0.01" value="${cfg[key]}" data-num="${key}">
+        <input type="number" min="0.01" max="0.99" step="0.01" value="${cfg[key]}" data-num="${key}">
+        <button data-reset="${key}">標準</button></div>`;
   const SCOPES = [['跟著捲動', 'follow'], ['整話', 'all'], ['畫面上的頁', 'screen']];
   let uiScale = Number(await GM.getValue('uiScale', '1')) || 1;
   let uiPos = null; // { rx, ry }：左上角在畫面中的比例位置
@@ -1248,10 +1257,10 @@
       <div class="mt-row">${SCOPES.map(([n, v]) => `<button data-scope="${v}" class="${v === cfg.scope ? 'mt-on' : ''}">${n}</button>`).join('')}</div>
       <div class="mt-label">找字方式</div>
       <div class="mt-row">${DETECTORS.map(([n, v]) => `<button data-det="${v}" class="${v === cfg.detector ? 'mt-on' : ''}">${n}</button>`).join('')}</div>
-      <div class="mt-label">AI 找字：信心門檻（多框會多抓到淡的字，也會多框到圖）</div>
-      <div class="mt-row">${CTD_SCORES.map(([n, v]) => `<button data-score="${v}" class="${v === cfg.ctdScore ? 'mt-on' : ''}">${n}</button>`).join('')}</div>
-      <div class="mt-label">AI 找字：重疊的框</div>
-      <div class="mt-row">${CTD_NMS.map(([n, v]) => `<button data-nms="${v}" class="${v === cfg.ctdNms ? 'mt-on' : ''}">${n}</button>`).join('')}</div>
+      <div class="mt-label">AI 找字：信心門檻（標準 0.4；越小框越多，也越容易框到圖）</div>
+      ${numRow('ctdScore')}
+      <div class="mt-label">AI 找字：重疊的框（標準 0.35；兩框重疊超過這個比例只留一個，越小越容易併成一個）</div>
+      ${numRow('ctdNms')}
       <div class="mt-label">翻譯</div>
       <button data-act="key">${cfg.apiKey ? '更換' : '設定'} API 金鑰</button>
       <button data-act="model">更換模型（目前：${cfg.model}）</button>
@@ -1281,13 +1290,8 @@
         refreshBoxes();
         return;
       }
-      if (b.dataset.score || b.dataset.nms) {
-        const key = b.dataset.score ? 'ctdScore' : 'ctdNms';
-        cfg[key] = Number(b.dataset.score || b.dataset.nms);
-        await GM.setValue(key, String(cfg[key]));
-        const attr = b.dataset.score ? '[data-score]' : '[data-nms]';
-        m.querySelectorAll(attr).forEach((x) => x.classList.toggle('mt-on', x === b));
-        refreshBoxes();
+      if (b.dataset.reset) {
+        setNum(b.dataset.reset, CTD_PARAMS[b.dataset.reset], true);
         return;
       }
       const act = b.dataset.act;
@@ -1299,6 +1303,29 @@
       } else if (act === 'key') await askKey();
       else if (act === 'model') await askModel();
     });
+    // 數字設定：拖滑桿或輸入數字，停下來 0.4 秒後存檔並重新框
+    const numTimers = {}; // 每個設定各自一個計時器，連續改兩個設定時都會存到
+    // typing：正在輸入的那一格先不改寫（不然打「0.3」打到「0」就會被改掉）
+    function setNum(key, v, now, typing = null) {
+      v = Math.round(Math.min(0.99, Math.max(0.01, v)) * 100) / 100;
+      cfg[key] = v;
+      m.querySelectorAll(`[data-num="${key}"]`).forEach((x) => { if (x !== typing && Number(x.value) !== v) x.value = v; });
+      clearTimeout(numTimers[key]);
+      numTimers[key] = setTimeout(() => GM.setValue(key, String(cfg[key])), now ? 0 : 400);
+      clearTimeout(numTimers.redraw);
+      numTimers.redraw = setTimeout(refreshBoxes, now ? 0 : 400);
+    }
+    m.addEventListener('input', (e) => {
+      const x = e.target.closest('[data-num]');
+      if (!x || x.value === '' || isNaN(Number(x.value))) return; // 數字還沒打完
+      setNum(x.dataset.num, Number(x.value), false, x);
+    });
+    m.addEventListener('change', (e) => {
+      const x = e.target.closest('[data-num]');
+      if (x) setNum(x.dataset.num, Number(x.value) || CTD_PARAMS[x.dataset.num], false);
+    });
+    // 在選單裡打字時，不要讓網站把按鍵當成翻頁之類的快捷鍵
+    for (const t of ['keydown', 'keyup', 'keypress']) m.addEventListener(t, (e) => e.stopPropagation());
     document.body.appendChild(m);
   }
 
