@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         漫畫 AI 翻譯（Gemini）
 // @namespace    manga-ai-translate
-// @version      2.3.2
+// @version      2.3.3
 // @description  把漫畫圖片裡的日文翻成繁體中文，直接蓋在對話框上
 // @match        *://*/*
 // @grant        GM.xmlHttpRequest
@@ -426,6 +426,7 @@
     // ---------- 找字 ----------
     // 字是一顆顆小小的墨色塊，四周是底色（黑字白底；或白字黑底）。
     // 頭髮、衣服、網點的墨色塊不是太大，就是四周是灰色的陰影和網點。
+    const BG_LIGHT = 215, BG_DARK = 80;
     const comp = new Int32Array(w * h);
     const glyphs = [];
     const inkIn = new Map(); // 白色區域 → 裡面有幾筆墨色
@@ -493,8 +494,9 @@
         glyphs.push({ minX, minY, maxX, maxY, size, n, invert, rid });
       }
     }
-    findGlyphs((g) => g < 140, (g) => g >= 215, false); // 白底黑字
-    findGlyphs((g) => g >= 215, (g) => g < 80, true); // 黑底白字
+    // 底色不一定是純白／純黑：淺灰漸層上的黑字、深色漸層上的白字也算
+    findGlyphs((g) => g < 140, (g) => g >= BG_LIGHT, false); // 淺色底黑字
+    findGlyphs((g) => g >= 215, (g) => g < BG_DARK, true); // 深色底白字
 
     // ---------- 把排在一起的字組成一塊 ----------
     const parent = glyphs.map((_, i) => i);
@@ -566,7 +568,7 @@
       for (let y = b.minY; y <= b.maxY; y++) for (let x = b.minX; x <= b.maxX; x++) {
         const g = gray[y * w + x];
         t++;
-        if (b.invert ? g < 80 : g >= 215) bg++;
+        if (b.invert ? g < BG_DARK : g >= BG_LIGHT) bg++;
         else if (b.invert ? g < 215 : g >= 140) mid++;
       }
       b.dens = b.ink / t;
@@ -606,10 +608,11 @@
         if (b.bgr >= 0.55 && b.mid <= 0.2) return true;
         return b.dens >= 0.25 && b.bgr >= 0.4 && b.mid <= 0.25; // 灰色背景上的短句
       }
-      if (b.bgr < 0.55) return false;
+      // 底色要夠多；字夠多又寫得夠密的一段（漸層、淺灰底上的字），底色可以少一點
+      if (b.bgr < (b.dens >= 0.18 ? 0.5 : b.count >= 10 && b.dens >= 0.1 && b.mid <= 0.22 ? 0.4 : 0.55)) return false;
       // 字很多的一大段，即使底色有點灰、字距比較鬆，也還是字
-      const midMax = b.count >= 30 ? 0.25 : 0.16;
-      if (b.region && textRatio(b.region) >= 0.5) return b.count >= 6 && b.dens >= (b.count >= 20 ? 0.06 : 0.07) && b.mid <= Math.min(midMax, b.count >= 30 ? 1 : 0.15);
+      const midMax = b.count >= 30 || b.dens >= 0.18 ? 0.25 : b.count >= 10 && b.dens >= 0.1 ? 0.22 : 0.16;
+      if (b.region && textRatio(b.region) >= 0.5) return b.count >= 6 && b.dens >= (b.count >= 20 ? 0.06 : 0.07) && b.mid <= Math.min(midMax, b.count >= 30 || b.dens >= 0.18 ? 1 : 0.15);
       return b.count >= 6 && b.dens >= (b.count >= 40 ? 0.06 : 0.08) && b.mid <= midMax;
     });
     // 特別大、又只有幾筆的（比這頁一般的字大很多），多半是圖（眼睛、葉子），不是字
