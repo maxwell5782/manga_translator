@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         漫畫 AI 翻譯（Gemini）
 // @namespace    manga-ai-translate
-// @version      1.9.0
+// @version      2.0.0
 // @description  把漫畫圖片裡的日文翻成繁體中文，直接蓋在對話框上
 // @match        *://*/*
 // @grant        GM.xmlHttpRequest
@@ -184,12 +184,13 @@
       'You are translating one page of a Japanese manga into Traditional Chinese as used in Taiwan (繁體中文、台灣用語).',
       'Find every piece of text a reader needs: speech bubbles, thought bubbles, narration boxes, signs, and handwritten lines.',
       'Ignore furigana (the small ruby text beside kanji), page numbers, and staff credits.',
-      'For each one return, in this order:',
-      '- balloon_2d: [ymin, xmin, ymax, xmax], normalized to 0-1000, of the whole speech balloon / thought balloon / narration box that contains the text, including its outline. For text that is not inside any balloon, use the same value as box_2d.',
-      '- original: the Japanese text of that balloon exactly as written (without furigana).',
-      '- box_2d: [ymin, xmin, ymax, xmax], normalized to 0-1000. It must cover ALL the Japanese text of that bubble, every column from the first to the last character, including small text and trailing dashes or ellipses. When in doubt make it slightly larger, but stay inside the balloon/box.',
+      'Speech balloons and boxes that were detected automatically are outlined in red, with a red number label at their top-left corner. The red marks are not part of the manga: ignore them when reading.',
+      'For each piece of text return, in this order:',
+      '- id: the number of the red outline that contains this text, or 0 if the text is not inside any numbered outline. Read the number carefully.',
+      '- box_2d: only when id is 0, [ymin, xmin, ymax, xmax] normalized to 0-1000 covering all of that text; when id is not 0, use [0, 0, 0, 0].',
+      '- original: the Japanese text exactly as written (without furigana).',
       '- text: a natural, fluent translation that keeps each character\'s tone and is about as long as the original. Do not add explanations.',
-      'One item per balloon or box: never split one balloon into several items, and never merge two balloons into one item.',
+      'One item per balloon or box: never split one balloon into several items, and never merge two balloons into one item. Two different items must never use the same id.',
       'Text written outside any balloon (inner monologue floating on the background, side notes) is its own separate item: never combine it with a nearby balloon, even when the same character says both.',
       'The translation must be entirely Traditional Chinese with no Japanese kana at all (e.g. translate えっ as 咦, あら as 哎呀).',
       'Only translate sound effects if they are large and important to the story; keep those very short.',
@@ -289,13 +290,13 @@
     items: {
       type: 'OBJECT',
       properties: {
-        balloon_2d: { type: 'ARRAY', items: { type: 'INTEGER' } },
+        id: { type: 'INTEGER' },
         box_2d: { type: 'ARRAY', items: { type: 'INTEGER' } },
         original: { type: 'STRING' },
         text: { type: 'STRING' },
       },
-      required: ['balloon_2d', 'box_2d', 'original', 'text'],
-      propertyOrdering: ['balloon_2d', 'box_2d', 'original', 'text'],
+      required: ['id', 'box_2d', 'original', 'text'],
+      propertyOrdering: ['id', 'box_2d', 'original', 'text'],
     },
   };
   async function gemini(b64, model) {
@@ -304,7 +305,7 @@
       [{ inline_data: { mime_type: 'image/jpeg', data: b64 } }, { text: buildPrompt() }],
       PAGE_SCHEMA
     );
-    return arr.filter((b) => b && Array.isArray(b.box_2d) && b.box_2d.length === 4 && b.text);
+    return arr.filter((b) => b && b.text && (Number(b.id) > 0 || validBox(b.box_2d)));
   }
 
   // AI 偶爾會把日文原封不動放進譯文：找出含假名的譯文，用純文字再翻一次
@@ -331,10 +332,22 @@
     }
   }
 
-  // ---------- 對齊到實際的對話框 ----------
-  // AI 給的框位置常常不準：從框內的白色像素往外填滿，找出整個白色對話框，用它的範圍來放譯文。
-  // 找不到封閉的白色對話框（例如文字直接寫在背景上）時，就沿用 AI 的框。
-  function refineBoxes(items, canvas) {
+  // ---------- 偵測對話框 ----------
+  // AI 回報的座標常常不準，所以先在本機找出所有對話框並編號，
+  // 把編號畫在送給 AI 的圖上，讓 AI 只要回答「這句在幾號框」。
+  function validBox(b) {
+    if (!Array.isArray(b) || b.length !== 4) return false;
+    const [y0, x0, y1, x1] = b.map(Number);
+    return Math.abs(y1 - y0) >= 3 && Math.abs(x1 - x0) >= 3;
+  }
+  function normBox(b) {
+    let [y0, x0, y1, x1] = b.map((v) => Math.max(0, Math.min(1000, Number(v) || 0)));
+    if (y1 < y0) [y0, y1] = [y1, y0];
+    if (x1 < x0) [x0, x1] = [x1, x0];
+    return [y0, x0, y1, x1];
+  }
+
+  function analyzePage(canvas) {
     const S = Math.min(1, 700 / Math.max(canvas.width, canvas.height));
     const w = Math.max(1, Math.round(canvas.width * S));
     const h = Math.max(1, Math.round(canvas.height * S));
@@ -344,17 +357,47 @@
     const ctx = c.getContext('2d');
     ctx.drawImage(canvas, 0, 0, w, h);
     let data;
-    try { data = ctx.getImageData(0, 0, w, h).data; } catch (_) { return items; }
+    try { data = ctx.getImageData(0, 0, w, h).data; } catch (_) { return null; }
 
+    const gray = new Uint8Array(w * h);
     const white = new Uint8Array(w * h);
-    for (let i = 0, p = 0; i < white.length; i++, p += 4) {
-      white[i] = data[p] * 0.3 + data[p + 1] * 0.59 + data[p + 2] * 0.11 >= 215 ? 1 : 0;
+    for (let i = 0, p = 0; i < gray.length; i++, p += 4) {
+      gray[i] = data[p] * 0.3 + data[p + 1] * 0.59 + data[p + 2] * 0.11;
+      white[i] = gray[i] >= 215 ? 1 : 0;
     }
+    // 修補分格線：對話框常常「破格」跨出分格線，裡面就會和頁面外圍的白邊連在一起。
+    // 找出又長又細的直線（分格線），把它被對話框打斷的缺口補上，對話框就會在分格線處封閉。
+    const DARK = 100;
+    function repairLines(len, across, at, total) {
+      for (let a = 3; a < across - 3; a++) {
+        let cnt = 0, thin = 0, first = -1, last = -1;
+        for (let b = 0; b < len; b++) {
+          const i = at(a, b);
+          if (gray[i] >= DARK) continue;
+          cnt++;
+          if (first < 0) first = b;
+          last = b;
+          if (gray[at(a - 3, b)] >= DARK || gray[at(a + 3, b)] >= DARK) thin++;
+        }
+        if (cnt < len * 0.35 || thin < cnt * 0.6) continue; // 不夠長，或是大片黑色背景而不是細線
+        let gap = -1;
+        for (let b = first; b <= last; b++) {
+          if (gray[at(a, b)] < DARK) {
+            if (gap >= 0 && b - gap < len * 0.3) for (let g = gap; g < b; g++) white[at(a, g)] = 0;
+            gap = -1;
+          } else if (gap < 0) gap = b;
+        }
+      }
+    }
+    repairLines(h, w, (x, y) => y * w + x); // 直的分格線
+    repairLines(w, h, (y, x) => y * w + x); // 橫的分格線
+
     const label = new Int32Array(w * h); // 0 = 還沒處理
     const regions = [null];
     const queue = new Int32Array(w * h);
     const LIMIT = w * h * 0.15;
 
+    // 從一個白色像素往外填滿，得到整塊相連的白色區域
     function flood(start) {
       const id = regions.length;
       let head = 0, tail = 0, n = 0, edge = false;
@@ -379,74 +422,183 @@
       regions.push({ n, minX, minY, maxX, maxY, bad: edge || n > LIMIT });
       return id;
     }
+    for (let i = 0; i < w * h; i++) if (white[i] && !label[i]) flood(i);
 
-    const out = [];
-    const byRegion = new Map();
-    // 把 0-1000 的框換成縮圖上的像素座標
-    function toPx(b) {
-      if (!Array.isArray(b) || b.length !== 4) return null;
-      let [y0, x0, y1, x1] = b.map((v) => Math.max(0, Math.min(1000, Number(v) || 0)));
-      if (y1 < y0) [y0, y1] = [y1, y0];
-      if (x1 < x0) [x0, x1] = [x1, x0];
-      if (y1 - y0 < 3 || x1 - x0 < 3) return null;
-      return { x0: (x0 / 1000) * (w - 1), x1: (x1 / 1000) * (w - 1), y0: (y0 / 1000) * (h - 1), y1: (y1 / 1000) * (h - 1) };
+    // 方形旁白框的四個角落是框內的白色；橢圓對話框的角落在框外
+    function shapeOf(id) {
+      const r = regions[id];
+      const dx = Math.max(1, Math.round((r.maxX - r.minX) * 0.06)), dy = Math.max(1, Math.round((r.maxY - r.minY) * 0.06));
+      let corners = 0;
+      for (const [cx, cy, sx, sy] of [[r.minX, r.minY, 1, 1], [r.maxX, r.minY, -1, 1], [r.minX, r.maxY, 1, -1], [r.maxX, r.maxY, -1, -1]]) {
+        let hit = false;
+        for (let k = 0; k <= 2 && !hit; k++) for (let m = 0; m <= 2 && !hit; m++) {
+          const x = cx + sx * (dx + k), y = cy + sy * (dy + m);
+          if (label[y * w + x] === id) hit = true;
+        }
+        if (hit) corners++;
+      }
+      return corners >= 3 ? 'rect' : 'ellipse';
     }
-    // 在框裡取點投票，找出大部分點落在哪個封閉的白色區域，並檢查大小、位置是否合理
-    function findRegion(b, { from, to, minR, maxR, overlap }) {
-      if (!b) return 0;
-      const boxArea = Math.max(1, (b.x1 - b.x0) * (b.y1 - b.y0));
-      const votes = new Map();
-      for (let gy = 0; gy <= 6; gy++) {
-        for (let gx = 0; gx <= 6; gx++) {
-          const fx = from + ((to - from) * gx) / 6, fy = from + ((to - from) * gy) / 6;
-          const x = Math.round(b.x0 + (b.x1 - b.x0) * fx);
-          const y = Math.round(b.y0 + (b.y1 - b.y0) * fy);
-          const i = y * w + x;
-          if (!white[i]) continue;
-          const id = label[i] || flood(i);
-          votes.set(id, (votes.get(id) || 0) + 1);
+
+    // 篩出像對話框的區域：大小適中、大部分是白色、中間有字
+    const cands = [];
+    const minArea = w * h * 0.002, maxArea = w * h * 0.15;
+    for (let id = 1; id < regions.length; id++) {
+      const r = regions[id];
+      if (r.bad) continue;
+      const bw = r.maxX - r.minX + 1, bh = r.maxY - r.minY + 1, area = bw * bh;
+      if (area < minArea || area > maxArea || bw < 12 || bh < 12) continue;
+      const fill = r.n / area;
+      if (fill < 0.45) continue;
+      let dark = 0, tot = 0;
+      for (let y = Math.round(r.minY + bh * 0.15); y <= r.maxY - bh * 0.15; y++) {
+        for (let x = Math.round(r.minX + bw * 0.15); x <= r.maxX - bw * 0.15; x++) {
+          tot++;
+          if (gray[y * w + x] < 128) dark++;
         }
       }
-      const cx = (b.x0 + b.x1) / 2, cy = (b.y0 + b.y1) / 2;
+      const ratio = tot ? dark / tot : 0;
+      if (ratio < 0.02 || ratio > 0.45) continue;
+      cands.push({ region: id });
+    }
+    // 大部分落在另一個較大候選框裡的小區域（對話框旁邊的縫隙）拿掉，避免編號疊在一起
+    const area = (r) => (r.maxX - r.minX + 1) * (r.maxY - r.minY + 1);
+    const kept = cands.filter((a) => {
+      const ra = regions[a.region];
+      return !cands.some((b) => {
+        if (b === a) return false;
+        const rb = regions[b.region];
+        if (area(rb) <= area(ra)) return false;
+        const ox = Math.max(0, Math.min(ra.maxX, rb.maxX) - Math.max(ra.minX, rb.minX) + 1);
+        const oy = Math.max(0, Math.min(ra.maxY, rb.maxY) - Math.max(ra.minY, rb.minY) + 1);
+        return ox * oy >= area(ra) * 0.7;
+      });
+    });
+    cands.length = 0;
+    cands.push(...kept);
+    // 照日漫閱讀順序編號（大致由上到下、由右到左），最多 60 個
+    cands.sort((a, b) => {
+      const ra = regions[a.region], rb = regions[b.region];
+      const rowA = Math.round(ra.minY / (h / 12)), rowB = Math.round(rb.minY / (h / 12));
+      return rowA - rowB || rb.maxX - ra.maxX;
+    });
+    cands.splice(60);
+
+    // 區域換成 0-1000 的框；往內縮一點才不會蓋到外框
+    function regionBox(id) {
+      const r = regions[id];
+      let { minX, minY, maxX, maxY } = r;
+      const shape = shapeOf(id);
+      // 方形旁白框：貼著外框的那一行字會把一小條白色切出去，往外延伸到外框線為止
+      if (shape === 'rect') {
+        const strip = (x0, y0, x1, y1) => {
+          let wt = 0, dk = 0, t = 0;
+          for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+            const g = gray[y * w + x];
+            t++;
+            if (g >= 215) wt++; else if (g < DARK) dk++;
+          }
+          return t && dk < t * 0.6 && wt >= t * 0.2 && wt + dk >= t * 0.6; // 白底黑字，不是外框線或灰色的圖
+        };
+        const mx = Math.ceil((maxX - minX) * 0.15), my = Math.ceil((maxY - minY) * 0.15);
+        for (let k = 0; k < mx && minX > 0 && strip(minX - 1, minY, minX - 1, maxY); k++) minX--;
+        for (let k = 0; k < mx && maxX < w - 1 && strip(maxX + 1, minY, maxX + 1, maxY); k++) maxX++;
+        for (let k = 0; k < my && minY > 0 && strip(minX, minY - 1, maxX, minY - 1); k++) minY--;
+        for (let k = 0; k < my && maxY < h - 1 && strip(minX, maxY + 1, maxX, maxY + 1); k++) maxY++;
+      }
+      const ry0 = (minY / (h - 1)) * 1000, ry1 = (maxY / (h - 1)) * 1000;
+      const rx0 = (minX / (w - 1)) * 1000, rx1 = (maxX / (w - 1)) * 1000;
+      const k = shape === 'rect' ? 0.015 : 0.02;
+      const ix = (rx1 - rx0) * k, iy = (ry1 - ry0) * k;
+      return { box: [ry0 + iy, rx0 + ix, ry1 - iy, rx1 - ix], shape };
+    }
+
+    // 沒有編號的文字：用 AI 給的框找附近的對話框（條件比較嚴格，避免對錯）
+    function snapText(b) {
+      const [y0, x0, y1, x1] = normBox(b);
+      const bx0 = (x0 / 1000) * (w - 1), bx1 = (x1 / 1000) * (w - 1);
+      const by0 = (y0 / 1000) * (h - 1), by1 = (y1 / 1000) * (h - 1);
+      const boxArea = Math.max(1, (bx1 - bx0) * (by1 - by0));
+      const votes = new Map();
+      for (let gy = 1; gy <= 7; gy++) {
+        for (let gx = 1; gx <= 7; gx++) {
+          const x = Math.round(bx0 + ((bx1 - bx0) * gx) / 8);
+          const y = Math.round(by0 + ((by1 - by0) * gy) / 8);
+          const id = label[y * w + x];
+          if (id) votes.set(id, (votes.get(id) || 0) + 1);
+        }
+      }
+      const cx = (bx0 + bx1) / 2, cy = (by0 + by1) / 2;
       let best = 0, bestV = 0;
       for (const [id, v] of votes) {
         const r = regions[id];
         if (r.bad) continue;
         const rArea = (r.maxX - r.minX + 1) * (r.maxY - r.minY + 1);
-        if (rArea < boxArea * minR || rArea > boxArea * maxR) continue;
+        if (rArea < boxArea * 0.15 || rArea > boxArea * 6) continue;
         if (cx < r.minX || cx > r.maxX || cy < r.minY || cy > r.maxY) continue;
-        const ox = Math.max(0, Math.min(b.x1, r.maxX) - Math.max(b.x0, r.minX));
-        const oy = Math.max(0, Math.min(b.y1, r.maxY) - Math.max(b.y0, r.minY));
-        if (ox * oy < boxArea * overlap) continue;
+        const ox = Math.max(0, Math.min(bx1, r.maxX) - Math.max(bx0, r.minX));
+        const oy = Math.max(0, Math.min(by1, r.maxY) - Math.max(by0, r.minY));
+        if (ox * oy < boxArea * 0.5) continue;
         if (v > bestV) { best = id; bestV = v; }
       }
       return best;
     }
 
-    for (const it of items) {
-      // 先用 AI 框的整個對話框來找（比較準），找不到再用文字的框
-      const best =
-        findRegion(toPx(it.balloon_2d), { from: 0.25, to: 0.75, minR: 0.3, maxR: 1.6, overlap: 0.6 }) ||
-        findRegion(toPx(it.box_2d), { from: 0.125, to: 0.875, minR: 0.15, maxR: 6, overlap: 0.5 });
-      if (!best) { out.push(it); continue; }
+    return { cands, regions, w, h, regionBox, snapText };
+  }
 
-      // 兩段譯文落在同一個對話框：合併成一段
-      if (byRegion.has(best)) {
-        const prev = byRegion.get(best);
+  // 在要送給 AI 的圖上畫出候選對話框的紅框和編號
+  function markedBase64(canvas, A) {
+    const c = document.createElement('canvas');
+    c.width = canvas.width;
+    c.height = canvas.height;
+    const ctx = c.getContext('2d');
+    ctx.drawImage(canvas, 0, 0);
+    if (A && A.cands.length) {
+      const sx = canvas.width / A.w, sy = canvas.height / A.h;
+      const fs = Math.max(14, Math.round(Math.max(canvas.width, canvas.height) * 0.016));
+      ctx.lineWidth = Math.max(2, Math.round(fs / 7));
+      ctx.font = `bold ${fs}px sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      A.cands.forEach((cd, k) => {
+        const r = A.regions[cd.region];
+        const x0 = r.minX * sx, y0 = r.minY * sy, x1 = (r.maxX + 1) * sx, y1 = (r.maxY + 1) * sy;
+        ctx.strokeStyle = 'rgba(230,0,0,.9)';
+        ctx.strokeRect(x0, y0, x1 - x0, y1 - y0);
+        const num = String(k + 1);
+        const bw = fs * (0.75 + 0.6 * num.length), bh = fs * 1.25;
+        const lx = Math.max(0, Math.min(x0 - bw * 0.35, c.width - bw));
+        const ly = Math.max(0, Math.min(y0 - bh * 0.35, c.height - bh));
+        ctx.fillStyle = 'rgb(220,0,0)';
+        ctx.fillRect(lx, ly, bw, bh);
+        ctx.fillStyle = '#fff';
+        ctx.fillText(num, lx + bw / 2, ly + bh / 2 + 1);
+      });
+    }
+    return c.toDataURL('image/jpeg', 0.85).split(',')[1];
+  }
+
+  // 依 AI 回答的編號擺放譯文；同一個框的多段合併，沒編號的照 AI 的框放
+  function placeItems(items, A) {
+    const out = [];
+    const byRegion = new Map();
+    for (const it of items) {
+      const id = Number(it.id) || 0;
+      let region = A && id > 0 && A.cands[id - 1] ? A.cands[id - 1].region : 0;
+      if (!region && A && validBox(it.box_2d)) region = A.snapText(it.box_2d);
+      if (!region) {
+        if (validBox(it.box_2d)) out.push({ ...it, box_2d: normBox(it.box_2d) });
+        continue;
+      }
+      if (byRegion.has(region)) {
+        const prev = byRegion.get(region);
         prev.text += (/[…！？。，、—!?.,]$/.test(prev.text) ? '' : '，') + it.text;
         continue;
       }
-      const r = regions[best];
-      const ry0 = (r.minY / (h - 1)) * 1000, ry1 = (r.maxY / (h - 1)) * 1000;
-      const rx0 = (r.minX / (w - 1)) * 1000, rx1 = (r.maxX / (w - 1)) * 1000;
-      // 白色面積佔外接方框九成以上是方形旁白框，否則當作橢圓對話框；譯文直接鋪滿整個框的內部
-      const fill = r.n / ((r.maxX - r.minX + 1) * (r.maxY - r.minY + 1));
-      const shape = fill > 0.9 ? 'rect' : 'ellipse';
-      const k = shape === 'rect' ? 0.015 : 0.02;
-      const ix = (rx1 - rx0) * k, iy = (ry1 - ry0) * k;
-      const box = [ry0 + iy, rx0 + ix, ry1 - iy, rx1 - ix];
+      const { box, shape } = A.regionBox(region);
       const ni = { ...it, box_2d: box, snapped: true, shape };
-      byRegion.set(best, ni);
+      byRegion.set(region, ni);
       out.push(ni);
     }
 
@@ -454,14 +606,14 @@
     const snappedBoxes = out.filter((i) => i.snapped).map((i) => i.box_2d);
     for (const it of out) {
       if (it.snapped) continue;
-      let [y0, x0, y1, x1] = it.box_2d.map(Number);
+      let [y0, x0, y1, x1] = it.box_2d;
       for (const [sy0, sx0, sy1, sx1] of snappedBoxes) {
         if (sx1 <= x0 || sx0 >= x1 || sy1 <= y0 || sy0 >= y1) continue;
         const cuts = [
-          [sy1, x0, y1, x1], // 切掉上方
-          [y0, x0, sy0, x1], // 切掉下方
-          [y0, sx1, y1, x1], // 切掉左方
-          [y0, x0, y1, sx0], // 切掉右方
+          [sy1, x0, y1, x1],
+          [y0, x0, sy0, x1],
+          [y0, sx1, y1, x1],
+          [y0, x0, y1, sx0],
         ].filter(([a, b, c, d]) => c - a > 5 && d - b > 5);
         if (!cuts.length) continue;
         cuts.sort((p, q) => (q[2] - q[0]) * (q[3] - q[1]) - (p[2] - p[0]) * (p[3] - p[1]));
@@ -567,13 +719,15 @@
     results.set(el, st);
     setStatus(st.layer, '翻譯中…');
     try {
-      const { b64, canvas } = await imageBase64(el);
+      const { canvas } = await imageBase64(el);
+      const A = analyzePage(canvas);
+      const b64 = markedBase64(canvas, A);
       let { items, model } = await geminiWithRetry(b64, (msg) => setStatus(st.layer, msg));
       if (items.some((i) => KANA.test(i.text))) {
         setStatus(st.layer, '補翻漏掉的日文…');
         await fixKana(items, model);
       }
-      items = refineBoxes(items, canvas);
+      items = placeItems(items, A);
       setStatus(st.layer, null);
       if (!items.length) toast('這頁沒有找到需要翻譯的文字');
       else toast(`翻譯完成（${model}）`, 1500);
