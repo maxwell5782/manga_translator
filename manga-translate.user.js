@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         漫畫 AI 翻譯（Gemini）
 // @namespace    manga-ai-translate
-// @version      1.8.0
+// @version      1.9.0
 // @description  把漫畫圖片裡的日文翻成繁體中文，直接蓋在對話框上
 // @match        *://*/*
 // @grant        GM.xmlHttpRequest
@@ -185,6 +185,7 @@
       'Find every piece of text a reader needs: speech bubbles, thought bubbles, narration boxes, signs, and handwritten lines.',
       'Ignore furigana (the small ruby text beside kanji), page numbers, and staff credits.',
       'For each one return, in this order:',
+      '- balloon_2d: [ymin, xmin, ymax, xmax], normalized to 0-1000, of the whole speech balloon / thought balloon / narration box that contains the text, including its outline. For text that is not inside any balloon, use the same value as box_2d.',
       '- original: the Japanese text of that balloon exactly as written (without furigana).',
       '- box_2d: [ymin, xmin, ymax, xmax], normalized to 0-1000. It must cover ALL the Japanese text of that bubble, every column from the first to the last character, including small text and trailing dashes or ellipses. When in doubt make it slightly larger, but stay inside the balloon/box.',
       '- text: a natural, fluent translation that keeps each character\'s tone and is about as long as the original. Do not add explanations.',
@@ -288,12 +289,13 @@
     items: {
       type: 'OBJECT',
       properties: {
+        balloon_2d: { type: 'ARRAY', items: { type: 'INTEGER' } },
         box_2d: { type: 'ARRAY', items: { type: 'INTEGER' } },
         original: { type: 'STRING' },
         text: { type: 'STRING' },
       },
-      required: ['box_2d', 'original', 'text'],
-      propertyOrdering: ['box_2d', 'original', 'text'],
+      required: ['balloon_2d', 'box_2d', 'original', 'text'],
+      propertyOrdering: ['balloon_2d', 'box_2d', 'original', 'text'],
     },
   };
   async function gemini(b64, model) {
@@ -380,46 +382,58 @@
 
     const out = [];
     const byRegion = new Map();
-    for (const it of items) {
-      let [y0, x0, y1, x1] = it.box_2d.map((v) => Math.max(0, Math.min(1000, Number(v) || 0)));
+    // 把 0-1000 的框換成縮圖上的像素座標
+    function toPx(b) {
+      if (!Array.isArray(b) || b.length !== 4) return null;
+      let [y0, x0, y1, x1] = b.map((v) => Math.max(0, Math.min(1000, Number(v) || 0)));
       if (y1 < y0) [y0, y1] = [y1, y0];
       if (x1 < x0) [x0, x1] = [x1, x0];
-      const bx0 = (x0 / 1000) * (w - 1), bx1 = (x1 / 1000) * (w - 1);
-      const by0 = (y0 / 1000) * (h - 1), by1 = (y1 / 1000) * (h - 1);
-      const boxArea = Math.max(1, (bx1 - bx0) * (by1 - by0));
-
-      // 在 AI 的框裡取 7x7 個點投票，看大部分落在哪個白色區域
+      if (y1 - y0 < 3 || x1 - x0 < 3) return null;
+      return { x0: (x0 / 1000) * (w - 1), x1: (x1 / 1000) * (w - 1), y0: (y0 / 1000) * (h - 1), y1: (y1 / 1000) * (h - 1) };
+    }
+    // 在框裡取點投票，找出大部分點落在哪個封閉的白色區域，並檢查大小、位置是否合理
+    function findRegion(b, { from, to, minR, maxR, overlap }) {
+      if (!b) return 0;
+      const boxArea = Math.max(1, (b.x1 - b.x0) * (b.y1 - b.y0));
       const votes = new Map();
-      for (let gy = 1; gy <= 7; gy++) {
-        for (let gx = 1; gx <= 7; gx++) {
-          const x = Math.round(bx0 + ((bx1 - bx0) * gx) / 8);
-          const y = Math.round(by0 + ((by1 - by0) * gy) / 8);
+      for (let gy = 0; gy <= 6; gy++) {
+        for (let gx = 0; gx <= 6; gx++) {
+          const fx = from + ((to - from) * gx) / 6, fy = from + ((to - from) * gy) / 6;
+          const x = Math.round(b.x0 + (b.x1 - b.x0) * fx);
+          const y = Math.round(b.y0 + (b.y1 - b.y0) * fy);
           const i = y * w + x;
           if (!white[i]) continue;
           const id = label[i] || flood(i);
           votes.set(id, (votes.get(id) || 0) + 1);
         }
       }
+      const cx = (b.x0 + b.x1) / 2, cy = (b.y0 + b.y1) / 2;
       let best = 0, bestV = 0;
       for (const [id, v] of votes) {
         const r = regions[id];
         if (r.bad) continue;
         const rArea = (r.maxX - r.minX + 1) * (r.maxY - r.minY + 1);
-        if (rArea < boxArea * 0.15 || rArea > boxArea * 6) continue; // 太小是字裡的空隙，太大不是同一個框
-        // AI 的框中心要落在這個對話框裡，而且框的一半以上要在對話框內，才算是同一個框
-        const cx = (bx0 + bx1) / 2, cy = (by0 + by1) / 2;
+        if (rArea < boxArea * minR || rArea > boxArea * maxR) continue;
         if (cx < r.minX || cx > r.maxX || cy < r.minY || cy > r.maxY) continue;
-        const ox = Math.max(0, Math.min(bx1, r.maxX) - Math.max(bx0, r.minX));
-        const oy = Math.max(0, Math.min(by1, r.maxY) - Math.max(by0, r.minY));
-        if (ox * oy < boxArea * 0.5) continue;
+        const ox = Math.max(0, Math.min(b.x1, r.maxX) - Math.max(b.x0, r.minX));
+        const oy = Math.max(0, Math.min(b.y1, r.maxY) - Math.max(b.y0, r.minY));
+        if (ox * oy < boxArea * overlap) continue;
         if (v > bestV) { best = id; bestV = v; }
       }
+      return best;
+    }
+
+    for (const it of items) {
+      // 先用 AI 框的整個對話框來找（比較準），找不到再用文字的框
+      const best =
+        findRegion(toPx(it.balloon_2d), { from: 0.25, to: 0.75, minR: 0.3, maxR: 1.6, overlap: 0.6 }) ||
+        findRegion(toPx(it.box_2d), { from: 0.125, to: 0.875, minR: 0.15, maxR: 6, overlap: 0.5 });
       if (!best) { out.push(it); continue; }
 
       // 兩段譯文落在同一個對話框：合併成一段
       if (byRegion.has(best)) {
         const prev = byRegion.get(best);
-        prev.text += ' ' + it.text;
+        prev.text += (/[…！？。，、—!?.,]$/.test(prev.text) ? '' : '，') + it.text;
         continue;
       }
       const r = regions[best];
