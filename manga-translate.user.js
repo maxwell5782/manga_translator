@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         漫畫 AI 翻譯（Gemini）
 // @namespace    manga-ai-translate
-// @version      2.3.1
+// @version      2.3.2
 // @description  把漫畫圖片裡的日文翻成繁體中文，直接蓋在對話框上
 // @match        *://*/*
 // @grant        GM.xmlHttpRequest
@@ -551,6 +551,11 @@
     // 每一群字的範圍、大小、像不像字
     const bboxArea = (r) => (r.maxX - r.minX + 1) * (r.maxY - r.minY + 1);
     // 對話框：不太大、內部幾乎都是白色（整格分格的白色背景比較大，裡面也有很多圖）
+    // 對話框裡的墨色大部分都是字；衣服、牆壁這類白色區域裡，墨色大多是線條
+    const glyphIn = new Map();
+    for (const g of glyphs) if (g.rid) glyphIn.set(g.rid, (glyphIn.get(g.rid) || 0) + 1);
+    const textRatio = (id) => (glyphIn.get(id) || 0) / Math.max(1, inkIn.get(id) || 0);
+    // 對話框：不太大、內部幾乎都是白色（整格分格的白色背景比較大，裡面也有很多圖）
     const balloon = (id) => id && !regions[id].bad && bboxArea(regions[id]) < w * h * 0.08 && regions[id].n > bboxArea(regions[id]) * 0.55;
     function measure(b) {
       const sizes = b.list.map((g) => g.size).sort((p, q) => p - q);
@@ -581,22 +586,36 @@
       measure(b);
       blocks.push(b);
     }
-    // 對話框裡的墨色大部分都是字；衣服、牆壁這類白色區域裡，墨色大多是線條
-    const glyphIn = new Map();
-    for (const g of glyphs) if (g.rid) glyphIn.set(g.rid, (glyphIn.get(g.rid) || 0) + 1);
-    const textRatio = (id) => (glyphIn.get(id) || 0) / Math.max(1, inkIn.get(id) || 0);
     // 一顆一顆的字排成一行：字的大小正常、墨色比例像字（太稀是零散的線條，太密是黑色色塊）、底色乾淨。
     // 在對話框裡的條件寬一點；飄在背景上的要更像字（字夠多、排得夠密）
     const raw = blocks;
+    const longSide = (b) => Math.max(b.maxX - b.minX, b.maxY - b.minY) + 1;
+    const shortSide = (b) => Math.min(b.maxX - b.minX, b.maxY - b.minY) + 1;
     blocks = blocks.filter((b) => {
-      if (b.char < 8 || b.char > 40 || b.dens > 0.4 || b.bgr < 0.55) return false;
-      // （只有幾筆的要寫得夠密，眼睛、衣服上的小線條比較稀）
-      // （字很多的一大段，即使底色有點灰、字距比較鬆，也還是字）
-      const midMax = b.count >= 30 ? 0.25 : 0.15;
-      if (b.region && textRatio(b.region) >= 0.5) return b.count >= 3 && b.dens >= (b.count < 6 ? 0.13 : b.count >= 20 ? 0.06 : 0.07) && b.mid <= midMax;
-      if (b.count >= 3 && b.count < 6) return b.dens >= 0.2 && b.mid <= 0.2; // 「ああ…」這種短短一句：要寫得夠密
-      return b.count >= 6 && b.dens >= (b.count >= 20 ? 0.06 : 0.08) && b.mid <= Math.min(midMax, b.count >= 30 ? 0.25 : 0.14);
+      if (b.char < 8 || b.char > 40 || b.dens > 0.4) return false;
+      if (shortSide(b) < b.char * 0.6) return false; // 細細的一條是線（虛線、地板），不是一行字
+      const room = b.region ? regions[b.region].n / bboxArea(b) : 0; // 對話框比字大多少
+      // 對話框裡只有一兩個字（「？」「あっ」）：對話框要比字大很多（眼白這種小區域不算）
+      if (b.region && textRatio(b.region) >= 0.8 && b.count >= 2 && b.count < 6) {
+        if (room >= 3 && b.char >= 10 && b.dens >= 0.15 && b.mid <= 0.15 && b.bgr >= 0.55) return true;
+      }
+      // 只有幾筆的短句：要排成細長的一行、寫得夠密（眼睛、小花紋大多是一團）
+      const line = longSide(b) >= shortSide(b) * 1.6;
+      if (b.count >= 3 && b.count < 6) {
+        if (!line || b.dens < 0.2) return false;
+        if (b.bgr >= 0.55 && b.mid <= 0.2) return true;
+        return b.dens >= 0.25 && b.bgr >= 0.4 && b.mid <= 0.25; // 灰色背景上的短句
+      }
+      if (b.bgr < 0.55) return false;
+      // 字很多的一大段，即使底色有點灰、字距比較鬆，也還是字
+      const midMax = b.count >= 30 ? 0.25 : 0.16;
+      if (b.region && textRatio(b.region) >= 0.5) return b.count >= 6 && b.dens >= (b.count >= 20 ? 0.06 : 0.07) && b.mid <= Math.min(midMax, b.count >= 30 ? 1 : 0.15);
+      return b.count >= 6 && b.dens >= (b.count >= 40 ? 0.06 : 0.08) && b.mid <= midMax;
     });
+    // 特別大、又只有幾筆的（比這頁一般的字大很多），多半是圖（眼睛、葉子），不是字
+    const chars = blocks.filter((b) => b.count >= 10).map((b) => b.char).sort((p, q) => p - q);
+    const pageChar = chars.length ? chars[chars.length >> 1] : 15;
+    blocks = blocks.filter((b) => b.region || b.count >= 10 || b.char <= pageChar * 1.4);
     // 同一個對話框裡的、或緊鄰的幾行字合成一塊
     for (let changed = true; changed;) {
       changed = false;
@@ -606,7 +625,7 @@
           if (a.invert !== b.invert) continue;
           // 分別在兩個對話框裡的，就算靠得很近也不合併
           if (a.region && b.region && a.region !== b.region) continue;
-          const T = Math.max(a.char, b.char);
+          const T = Math.min(a.char, b.char); // 用比較小的字算距離，大字（狀聲詞）才不會把周圍的字都串在一起
           const gx = Math.max(a.minX - b.maxX, b.minX - a.maxX);
           const gy = Math.max(a.minY - b.maxY, b.minY - a.maxY);
           const oy = Math.min(a.maxY, b.maxY) - Math.max(a.minY, b.minY);
