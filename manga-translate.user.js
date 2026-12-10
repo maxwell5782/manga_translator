@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         漫畫 AI 翻譯（Gemini）
 // @namespace    manga-ai-translate
-// @version      2.2.0
+// @version      2.2.1
 // @description  把漫畫圖片裡的日文翻成繁體中文，直接蓋在對話框上
 // @match        *://*/*
 // @grant        GM.xmlHttpRequest
@@ -480,7 +480,8 @@
     }
 
     // 計算區域裡有幾個被它完全包圍的非白色小塊（通常是字），
-    // 以及外輪廓有多曲折（圓形約 1；頭髮、臉這種鋸齒狀的輪廓會大很多）
+    // 以及外輪廓有多曲折：輪廓長度²／面積，再除以同樣長寬的矩形的值，細長的直式框才不會被當成曲折
+    // （方框、橢圓約 1，尖角對話框約 1.4；頭髮、臉這種鋸齒狀的輪廓會到 2 以上）
     function holesOf(id, r) {
       const bw = r.maxX - r.minX + 1, bh = r.maxY - r.minY + 1;
       const seen = new Uint8Array(bw * bh);
@@ -510,7 +511,8 @@
         if (label[(r.minY + y) * w + r.minX + x] !== id) continue;
         if (x === 0 || y === 0 || x === bw - 1 || y === bh - 1 || seen[y * bw + x - 1] || seen[y * bw + x + 1] || seen[(y - 1) * bw + x] || seen[(y + 1) * bw + x]) per++;
       }
-      const outside = seen.reduce((t, v) => t + v, 0);
+      let outside = 0;
+      for (let j = 0; j < seen.length; j++) outside += seen[j];
       let holes = 0;
       for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) {
         if (seen[y * bw + x] || label[(r.minY + y) * w + r.minX + x] === id) continue;
@@ -518,7 +520,8 @@
         open(x, y);
         fill();
       }
-      return { holes, jagged: (per * per) / (4 * Math.PI * Math.max(1, bw * bh - outside)) };
+      const rectPer = 2 * (bw + bh);
+      return { holes, jagged: (per * per * bw * bh) / (Math.max(1, bw * bh - outside) * rectPer * rectPer) };
     }
 
     // 篩出像對話框的區域：大小適中、大部分是白色、中間有字
@@ -547,8 +550,8 @@
       // 字會在白色區域裡留下一個個被白色包圍的「洞」；頭髮、衣服的反光、細長縫隙這類區域幾乎沒有
       const hs = holesOf(id, r);
       if (hs.holes < 2) continue;
-      // 輪廓太曲折的是頭髮、臉或分格背景，不是對話框（尖角的對話框大約 2 以內）
-      if (hs.jagged > 2.2) continue;
+      // 輪廓太曲折的是頭髮、臉或分格背景，不是對話框
+      if (hs.jagged > 1.7) continue;
       cands.push({ region: id });
     }
     // 大部分落在另一個較大候選框裡的小區域（對話框旁邊的縫隙）拿掉，避免編號疊在一起
