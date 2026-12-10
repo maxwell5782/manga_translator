@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         漫畫 AI 翻譯（Gemini）
 // @namespace    manga-ai-translate
-// @version      2.3.0
+// @version      2.3.1
 // @description  把漫畫圖片裡的日文翻成繁體中文，直接蓋在對話框上
 // @match        *://*/*
 // @grant        GM.xmlHttpRequest
@@ -591,8 +591,11 @@
     blocks = blocks.filter((b) => {
       if (b.char < 8 || b.char > 40 || b.dens > 0.4 || b.bgr < 0.55) return false;
       // （只有幾筆的要寫得夠密，眼睛、衣服上的小線條比較稀）
-      if (b.region && textRatio(b.region) >= 0.5) return b.count >= 3 && b.dens >= (b.count < 6 ? 0.13 : 0.07) && b.mid <= 0.15;
-      return b.count >= 6 && b.dens >= 0.08 && b.mid <= 0.13;
+      // （字很多的一大段，即使底色有點灰、字距比較鬆，也還是字）
+      const midMax = b.count >= 30 ? 0.25 : 0.15;
+      if (b.region && textRatio(b.region) >= 0.5) return b.count >= 3 && b.dens >= (b.count < 6 ? 0.13 : b.count >= 20 ? 0.06 : 0.07) && b.mid <= midMax;
+      if (b.count >= 3 && b.count < 6) return b.dens >= 0.2 && b.mid <= 0.2; // 「ああ…」這種短短一句：要寫得夠密
+      return b.count >= 6 && b.dens >= (b.count >= 20 ? 0.06 : 0.08) && b.mid <= Math.min(midMax, b.count >= 30 ? 0.25 : 0.14);
     });
     // 同一個對話框裡的、或緊鄰的幾行字合成一塊
     for (let changed = true; changed;) {
