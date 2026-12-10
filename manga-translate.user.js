@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         漫畫 AI 翻譯（Gemini）
 // @namespace    manga-ai-translate
-// @version      2.1.2
+// @version      2.1.3
 // @description  把漫畫圖片裡的日文翻成繁體中文，直接蓋在對話框上
 // @match        *://*/*
 // @grant        GM.xmlHttpRequest
@@ -417,8 +417,7 @@
 
     // 方形旁白框的四個角落是框內的白色；橢圓對話框的角落在框外
     // 回傳 [左上, 右上, 左下, 右下] 四個角落是不是在區域裡
-    function cornersOf(id) {
-      const r = regions[id];
+    function cornersOf(id, r = regions[id]) {
       const dx = Math.max(1, Math.round((r.maxX - r.minX) * 0.06)), dy = Math.max(1, Math.round((r.maxY - r.minY) * 0.06));
       return [[r.minX, r.minY, 1, 1], [r.maxX, r.minY, -1, 1], [r.minX, r.maxY, 1, -1], [r.maxX, r.maxY, -1, -1]].map(([cx, cy, sx, sy]) => {
         for (let k = 0; k <= 2; k++) for (let m = 0; m <= 2; m++) {
@@ -464,10 +463,54 @@
         b = { minX: extent(r.minX, bottom[0], r.maxX, bottom[1], 'minX'), minY: extent(right[0], r.minY, right[1], r.maxY, 'minY'), maxX: r.maxX, maxY: r.maxY };
       }
       if ([a, b].some((q) => Object.values(q).some((v) => v === null))) return null;
+      // 拆出來的兩塊都要是完整的方框（四個角都在區域裡），尖角或不規則的對話框不拆
+      if (![a, b].every((q) => cornersOf(id, q).every(Boolean))) return null;
       // 兩個框都要明顯比整塊小，才是真的 L 形，不是邊緣有點缺角的單一框
       const ok = (q) => q.maxX - q.minX + 1 < bw * 0.85 && q.maxY - q.minY + 1 < bh * 0.85 && q.maxX - q.minX >= 12 && q.maxY - q.minY >= 12;
       if (!ok(a) || !ok(b)) return null;
       return [a, b].map((q) => ({ region: id, ...q, shape: 'rect', split: true }));
+    }
+
+    // 計算區域裡有幾個被它完全包圍的非白色小塊（通常是字），
+    // 以及外輪廓有多曲折（圓形約 1；頭髮、臉這種鋸齒狀的輪廓會大很多）
+    function holesOf(id, r) {
+      const bw = r.maxX - r.minX + 1, bh = r.maxY - r.minY + 1;
+      const seen = new Uint8Array(bw * bh);
+      const stack = [];
+      const open = (x, y) => {
+        const j = y * bw + x;
+        if (seen[j] || label[(r.minY + y) * w + r.minX + x] === id) return;
+        seen[j] = 1;
+        stack.push(j);
+      };
+      const fill = () => {
+        while (stack.length) {
+          const j = stack.pop(), x = j % bw, y = (j / bw) | 0;
+          if (x > 0) open(x - 1, y);
+          if (x < bw - 1) open(x + 1, y);
+          if (y > 0) open(x, y - 1);
+          if (y < bh - 1) open(x, y + 1);
+        }
+      };
+      // 先把跟外框相連的非白色部分標掉，剩下的就是洞
+      for (let x = 0; x < bw; x++) { open(x, 0); open(x, bh - 1); }
+      for (let y = 0; y < bh; y++) { open(0, y); open(bw - 1, y); }
+      fill();
+      // 外輪廓：區域像素旁邊就是外面（或框的邊界）
+      let per = 0;
+      for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) {
+        if (label[(r.minY + y) * w + r.minX + x] !== id) continue;
+        if (x === 0 || y === 0 || x === bw - 1 || y === bh - 1 || seen[y * bw + x - 1] || seen[y * bw + x + 1] || seen[(y - 1) * bw + x] || seen[(y + 1) * bw + x]) per++;
+      }
+      const outside = seen.reduce((t, v) => t + v, 0);
+      let holes = 0;
+      for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) {
+        if (seen[y * bw + x] || label[(r.minY + y) * w + r.minX + x] === id) continue;
+        holes++;
+        open(x, y);
+        fill();
+      }
+      return { holes, jagged: (per * per) / (4 * Math.PI * Math.max(1, bw * bh - outside)) };
     }
 
     // 篩出像對話框的區域：大小適中、大部分是白色、中間有字
@@ -493,6 +536,11 @@
       if (ratio < 0.02 || ratio > 0.45) continue;
       // 對話框裡是白底黑字，灰色只有字的邊緣一點點；臉、背景這類畫出來的白色區域有大量灰色的陰影和網點
       if (tot && mid / tot > 0.1 && mid > dark * 1.5) continue;
+      // 字會在白色區域裡留下一個個被白色包圍的「洞」；頭髮、衣服的反光、細長縫隙這類區域幾乎沒有
+      const hs = holesOf(id, r);
+      if (hs.holes < 2) continue;
+      // 輪廓太曲折的是頭髮、臉或分格背景，不是對話框（尖角的對話框大約 2 以內）
+      if (hs.jagged > 2.2) continue;
       cands.push({ region: id });
     }
     // 大部分落在另一個較大候選框裡的小區域（對話框旁邊的縫隙）拿掉，避免編號疊在一起
