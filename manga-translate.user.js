@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         漫畫 AI 翻譯（Gemini）
 // @namespace    manga-ai-translate
-// @version      2.4.0
+// @version      2.5.0
 // @description  把漫畫圖片裡的日文翻成繁體中文，直接蓋在對話框上
 // @match        *://*/*
 // @require      https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort.webgpu.min.js
@@ -23,13 +23,15 @@
   const DEFAULT_MODEL = 'gemini-flash-latest';
   const MIN_SIDE = 250;      // 畫面上至少這麼大的圖才當作漫畫頁
   const MAX_UPLOAD = 1600;   // 上傳前縮到最長邊 1600px，省流量也省額度
-  const MAX_PAGES_PER_TAP = 2;
+  const MAX_PAGES_PER_TAP = 2;  // 「畫面上的頁」模式一次翻幾頁
+  const BATCH_CONCURRENCY = 2;  // 「整話」模式同時翻幾頁
 
   // 手機、平板預設用規則找字（AI 模型 95 MB，太大）；電腦預設用 AI 模型
   const IS_MOBILE = /iPhone|iPad|iPod|Android|Mobile/i.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
   const cfg = {
     apiKey: await GM.getValue('apiKey', ''),
     model: await GM.getValue('model', DEFAULT_MODEL),
+    scope: await GM.getValue('scope', 'follow'), // 翻譯範圍：'follow'（跟著捲動）、'all'（整話）、'screen'（畫面上的頁）
     detector: await GM.getValue('detector', IS_MOBILE ? 'rules' : 'ai'), // 找字方式：'ai'（comic-text-detector 模型）或 'rules'（analyzePage）
   };
 
@@ -67,6 +69,7 @@
       font:700 12px/1 -apple-system,sans-serif;padding:2px 4px;border-radius:4px}
     #mt-ui #mt-set,#mt-ui #mt-box{width:calc(34px*var(--mt-s,1));height:calc(34px*var(--mt-s,1));font-size:calc(16px*var(--mt-s,1));opacity:.8}
     #mt-ui #mt-go.mt-busy{background:rgba(40,90,200,.9)}
+    #mt-ui #mt-go.mt-auto{background:rgba(30,140,70,.9)}
     #mt-menu{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);z-index:2147483647;width:min(300px,86vw);
       background:rgba(28,28,30,.96);color:#fff;border-radius:16px;padding:14px;box-shadow:0 8px 30px rgba(0,0,0,.5);
       font:15px/1.4 -apple-system,"PingFang TC",sans-serif;display:flex;flex-direction:column;gap:8px}
@@ -1084,7 +1087,8 @@
   requestAnimationFrame(tick);
 
   // ---------- 主流程 ----------
-  async function translate(el) {
+  // batch：整話翻譯時不跳每頁的完成提示，失敗時把錯誤交給排隊的地方處理
+  async function translate(el, batch = false) {
     busy.add(el);
     updateBusy();
     const st = { layer: makeLayer(), src: srcOf(el), shown: true, lastW: 0, lastH: 0 };
@@ -1102,7 +1106,8 @@
       }
       items = placeItems(items, A);
       setStatus(st.layer, null);
-      if (!items.length) toast('這頁沒有找到需要翻譯的文字');
+      if (batch) { /* 進度由排隊的地方顯示 */ }
+      else if (!items.length) toast('這頁沒有找到需要翻譯的文字');
       else toast(`翻譯完成（${model}）` + detectNote(), detectNote() ? 6000 : 1500);
       addBubbles(st.layer, items);
       if (model !== cfg.model) offerModel(model);
@@ -1112,6 +1117,7 @@
     } catch (e) {
       st.layer.remove();
       results.delete(el);
+      if (batch) throw e;
       toast(e.message || String(e), 9000);
     } finally {
       busy.delete(el);
@@ -1119,8 +1125,10 @@
     }
   }
   function updateBusy() {
-    goBtn.classList.toggle('mt-busy', busy.size > 0);
-    goBtn.textContent = busy.size ? '…' : '譯';
+    const on = busy.size > 0 || batch.list.length > 0;
+    goBtn.classList.toggle('mt-busy', on);
+    goBtn.classList.toggle('mt-auto', batch.follow && !on);
+    goBtn.textContent = on ? '…' : batch.follow ? '自' : '譯';
   }
 
   async function askKey() {
@@ -1161,6 +1169,7 @@
   // ---------- 按鈕大小與位置 ----------
   const SIZES = [['小', 0.8], ['中', 1], ['大', 1.3], ['特大', 1.6]];
   const DETECTORS = [['AI 模型', 'ai'], ['規則', 'rules']];
+  const SCOPES = [['跟著捲動', 'follow'], ['整話', 'all'], ['畫面上的頁', 'screen']];
   let uiScale = Number(await GM.getValue('uiScale', '1')) || 1;
   let uiPos = null; // { rx, ry }：左上角在畫面中的比例位置
   try { uiPos = JSON.parse(await GM.getValue('uiPos', '') || 'null'); } catch (_) { uiPos = null; }
@@ -1230,6 +1239,8 @@
       <div class="mt-row">${SIZES.map(([n, v]) => `<button data-size="${v}" class="${v === uiScale ? 'mt-on' : ''}">${n}</button>`).join('')}</div>
       <div class="mt-label">按鈕位置：按住「譯」直接拖曳就能移動</div>
       <button data-act="resetpos">按鈕放回右下角</button>
+      <div class="mt-label">按「譯」時翻譯（「框」在「畫面上的頁」以外都框整話）</div>
+      <div class="mt-row">${SCOPES.map(([n, v]) => `<button data-scope="${v}" class="${v === cfg.scope ? 'mt-on' : ''}">${n}</button>`).join('')}</div>
       <div class="mt-label">找字方式</div>
       <div class="mt-row">${DETECTORS.map(([n, v]) => `<button data-det="${v}" class="${v === cfg.detector ? 'mt-on' : ''}">${n}</button>`).join('')}</div>
       <div class="mt-label">翻譯</div>
@@ -1245,6 +1256,12 @@
         await GM.setValue('uiScale', String(uiScale));
         applyUi();
         m.querySelectorAll('[data-size]').forEach((x) => x.classList.toggle('mt-on', x === b));
+        return;
+      }
+      if (b.dataset.scope) {
+        cfg.scope = b.dataset.scope;
+        await GM.setValue('scope', cfg.scope);
+        m.querySelectorAll('[data-scope]').forEach((x) => x.classList.toggle('mt-on', x === b));
         return;
       }
       if (b.dataset.det) {
@@ -1311,12 +1328,18 @@
       boxBtn.classList.remove('mt-on');
       return;
     }
-    const vis = visiblePages();
+    const vis = cfg.scope === 'screen' ? visiblePages() : allPages();
     if (!vis.length) return toast('畫面上找不到漫畫圖片');
     boxBtn.classList.add('mt-on');
-    let total = 0;
+    let total = 0, n = 0;
     for (const el of vis) {
-      try { total += await showBoxes(el); } catch (e) { toast(e.message || String(e), 6000); }
+      if (!boxBtn.classList.contains('mt-on')) return; // 中途按了「框」清除
+      if (vis.length > 1) toast(`框出文字範圍 ${++n}/${vis.length}…`, 60000);
+      try {
+        await ensureLoaded(el);
+        if (!boxBtn.classList.contains('mt-on')) return;
+        total += await showBoxes(el);
+      } catch (e) { toast(e.message || String(e), 6000); }
     }
     if (!boxViews.size) boxBtn.classList.remove('mt-on');
     else toast(`找到 ${total} 個可能的文字範圍\n紅框＝找到的文字，藍虛線＝譯文位置` + detectNote(), detectNote() ? 6000 : 3000);
@@ -1331,19 +1354,160 @@
       .map((o) => o.el);
   }
 
+  // ---------- 整話：同一話的所有頁（包括還沒捲到、還沒載入的） ----------
+  // 從畫面上的大圖出發，找跟它同一種的圖：class 一樣的，或在同一個容器裡的
+  const LAZY_ATTRS = ['data-src', 'data-original', 'data-lazy-src', 'data-lazy'];
+  function lazySrc(el) {
+    for (const a of LAZY_ATTRS) { const v = el.getAttribute(a); if (v && !v.startsWith('data:')) return v; }
+    return '';
+  }
+  function allPages(fromHere = true) {
+    const seeds = candidates();
+    const set = new Set(seeds);
+    for (const s of seeds) {
+      const cls = s.getAttribute('class') || '';
+      const scope = cls ? document : s.parentElement?.parentElement?.parentElement || document;
+      for (const el of scope.querySelectorAll(s.tagName.toLowerCase())) {
+        if ((el.getAttribute('class') || '') !== cls || el.closest('#mt-root, #mt-ui')) continue;
+        // 已經載入、但很小的圖（圖示、縮圖）不算；還沒載入的先算進來
+        if (isReady(el) && Math.max(el.naturalWidth || el.width, el.naturalHeight || el.height) < MIN_SIDE && !lazySrc(el)) continue;
+        set.add(el);
+      }
+    }
+    const list = [...set].sort((a, b) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1));
+    if (!fromHere) return list;
+    // 從畫面上這頁開始往後翻，最後才回頭翻前面的
+    const here = visiblePages()[0];
+    const k = here ? list.indexOf(here) : -1;
+    return k > 0 ? list.slice(k).concat(list.slice(0, k)) : list;
+  }
+  // 還沒載入的圖（loading="lazy" 或 data-src）：讓它現在就載入
+  async function ensureLoaded(el) {
+    const big = () => isReady(el) && Math.max(el.naturalWidth || el.width, el.naturalHeight || el.height) >= MIN_SIDE;
+    if (big()) return;
+    if (el.tagName === 'IMG') {
+      if (el.loading === 'lazy') el.loading = 'eager';
+      const ds = lazySrc(el);
+      if (ds && el.getAttribute('src') !== ds) el.src = ds;
+    }
+    for (let t = 0; t < 150; t++) { // 最多等 30 秒
+      await sleep(200);
+      if (big()) return;
+    }
+    throw new Error('圖片載入不了');
+  }
+
+  // ---------- 排隊翻譯（整話、跟著捲動） ----------
+  // follow：跟著捲動模式開著時，畫面上和下面一個畫面內的頁會自動加進來
+  const batch = { list: [], total: 0, done: 0, failed: 0, running: 0, follow: false, stopped: false, skip: new Set() };
+  function batchActive() { return batch.list.length > 0 || batch.running > 0; }
+  function batchProgress() {
+    if (batch.follow) return toast(`自動翻譯中：已翻 ${batch.done - batch.failed} 頁\n再按一次「譯」關閉`, 1500);
+    toast(`整話翻譯 ${batch.done}/${batch.total}\n再按一次「譯」停止`, 60000);
+  }
+  function batchAdd(els) {
+    const fresh = els.filter((el) => !results.has(el) && !busy.has(el) && !batch.list.includes(el) && !batch.skip.has(el));
+    if (!fresh.length) return 0;
+    batch.list.push(...fresh);
+    batch.total += fresh.length;
+    batch.stopped = false;
+    batch.stopErr = '';
+    batchPump();
+    return fresh.length;
+  }
+  function batchStop(msg) {
+    batch.list = [];
+    batch.follow = false;
+    batch.stopped = true;
+    updateBusy();
+    if (msg) toast(msg, 9000);
+  }
+  function batchPump() {
+    while (batch.running < BATCH_CONCURRENCY && batch.list.length) {
+      const el = batch.list.shift();
+      batch.running++;
+      (async () => {
+        let err = null;
+        try {
+          if (el.isConnected) {
+            await ensureLoaded(el);
+            if (!results.has(el) && !busy.has(el)) await translate(el, true);
+          }
+        } catch (e) {
+          err = e;
+          batch.failed++;
+          batch.skip.add(el); // 跟著捲動時不要一直重試同一頁
+        }
+        batch.running--;
+        batch.done++;
+        // 金鑰錯誤、額度用完這類問題，後面的頁也會失敗：先停下來
+        if (err && err.status && err.status !== 404) {
+          batch.stopErr = `翻譯失敗：${err.message || err}\n已停止，再按「譯」會從沒翻的頁繼續`;
+          batchStop(batch.stopErr);
+        } else if (err && batch.follow) {
+          toast(`有一頁翻譯失敗：${err.message || err}`, 5000);
+        } else if (batchActive() || batch.follow) {
+          batchProgress();
+        } else if (batch.stopped) {
+          // 按了停止之後，正在翻的頁翻完了
+          if (!err) toast(batch.stopErr || `已停止，這次翻好 ${batch.done - batch.failed} 頁\n再按「譯」會從沒翻的頁繼續`, batch.stopErr ? 9000 : 6000);
+        } else {
+          toast(`整話翻譯完成：${batch.done - batch.failed}/${batch.total} 頁` + (batch.failed ? `（${batch.failed} 頁失敗，再按「譯」重試）` : '') + detectNote(), 6000);
+        }
+        updateBusy();
+        batchPump();
+      })();
+    }
+    updateBusy();
+  }
+  // 跟著捲動：畫面上的頁，和往下一個畫面高度內的頁（先翻好等你捲過去）
+  // 還沒載入的圖高度是 0，會全部疊在同一個位置：一次只多拿一張，等它載入、撐開版面後再看下一張
+  function pagesNearView() {
+    const out = [];
+    for (const el of allPages(false)) {
+      if (batch.skip.has(el)) continue;
+      const r = el.getBoundingClientRect();
+      if (!(r.top < innerHeight * 2 && r.bottom > innerHeight * 0.1)) continue; // 只露出一點點底邊的上一頁不算
+      if (r.height < MIN_SIDE * 0.5) {
+        out.push(el);
+        break;
+      }
+      if (r.left < innerWidth && r.right > 0) out.push(el);
+    }
+    return out;
+  }
+  setInterval(() => { if (batch.follow) batchAdd(pagesNearView()); }, 800);
+
   async function onGo() {
     if (!cfg.apiKey) {
       await askKey();
       if (!cfg.apiKey) return;
     }
-    const vis = visiblePages();
+    // 自動翻譯（跟著捲動）開著，或整話還在排隊：再按一次就停止（正在翻的頁會翻完）
+    if (batch.follow) {
+      batchStop(`已關閉自動翻譯（翻了 ${batch.done - batch.failed} 頁）`);
+      return;
+    }
+    if (batch.list.length) {
+      const left = batch.list.length;
+      batchStop(`已停止，還有 ${left} 頁沒翻\n再按「譯」會繼續`);
+      return;
+    }
+    batch.skip.clear(); // 重新按「譯」：之前失敗的頁再試一次
+    const vis = cfg.scope === 'all' ? allPages() : cfg.scope === 'follow' ? pagesNearView() : visiblePages();
     if (!vis.length) return toast('畫面上找不到漫畫圖片');
 
     const todo = vis.filter((el) => !results.has(el) && !busy.has(el));
     if (todo.length) {
-      todo.forEach(translate);
+      if (cfg.scope === 'screen') { todo.forEach((el) => translate(el)); return; }
+      batch.total = batch.done = batch.failed = 0;
+      batch.follow = cfg.scope === 'follow';
+      batchAdd(todo);
+      if (batch.follow) toast('自動翻譯開啟：捲到哪翻到哪\n再按一次「譯」關閉', 3000);
+      else batchProgress();
       return;
     }
+    if (batch.running) return batchProgress();
     // 畫面上的頁面都翻好了：切換顯示譯文／原文
     const anyShown = vis.some((el) => results.get(el)?.shown);
     vis.forEach((el) => { const st = results.get(el); if (st) st.shown = !anyShown; });

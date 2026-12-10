@@ -14,6 +14,7 @@
   （連前處理約 0.3 秒）。WASM 單執行緒一頁約 6 秒。zerosumonline 沒有 CSP。
 - 28 頁跟 `tools/run_ctd.py` 比對：框數、順序全部一致，座標差 1–3 像素（取整）。
 - 還沒做：把框擴張到對話框（譯文空間）、用 `seg` 只蓋原文、fp16 模型。
+- 2.5.0 加了翻譯範圍（跟著捲動／整話／畫面上的頁），見 README。測試網址：<https://nihonkuni.com/manga/futoku-no-guild-raw-270/chapter-113.308310.html>（30 頁 `img.chapter-img`，第 4 頁起 `loading="lazy"`，圖片跨網域、沒有 CORS，要靠 `GM.xmlHttpRequest` 讀）。
 
 這份文件給接手的人（或在使用者電腦上開的新 Claude 對話）看。
 目標：電腦瀏覽器（Chrome / Edge + Tampermonkey 或 Violentmonkey）看漫畫時，
