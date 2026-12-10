@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         漫畫 AI 翻譯（Gemini）
 // @namespace    manga-ai-translate
-// @version      2.1.3
+// @version      2.2.0
 // @description  把漫畫圖片裡的日文翻成繁體中文，直接蓋在對話框上
 // @match        *://*/*
 // @grant        GM.xmlHttpRequest
@@ -30,6 +30,7 @@
   };
 
   const results = new Map(); // element -> { layer, src, shown, lastW, lastH }
+  const boxViews = new Map(); // element -> { layer, src, shown, lastW, lastH }：「框」按鈕畫出的偵測範圍
   const busy = new Set();
   const history = [];        // 前幾頁的譯文，讓 AI 記得角色名字和劇情
 
@@ -55,7 +56,13 @@
       background:rgba(30,30,30,.82);color:#fff;font-family:-apple-system,"PingFang TC",sans-serif;
       box-shadow:0 2px 8px rgba(0,0,0,.35);cursor:pointer;-webkit-tap-highlight-color:transparent}
     #mt-ui #mt-go{width:calc(52px*var(--mt-s,1));height:calc(52px*var(--mt-s,1));font-size:calc(22px*var(--mt-s,1));font-weight:700}
-    #mt-ui #mt-set{width:calc(34px*var(--mt-s,1));height:calc(34px*var(--mt-s,1));font-size:calc(16px*var(--mt-s,1));opacity:.8}
+    #mt-ui #mt-box.mt-on{background:rgba(210,30,30,.9);opacity:1}
+    .mt-box{position:absolute;box-sizing:border-box;border:2px solid rgba(230,0,0,.9)}
+    .mt-box.mt-split{border-color:rgba(255,140,0,.95)}
+    .mt-fill{position:absolute;box-sizing:border-box;border:1.5px dashed rgba(0,110,255,.9);background:rgba(0,110,255,.08)}
+    .mt-num{position:absolute;left:-2px;top:-2px;transform:translate(-35%,-35%);background:rgb(220,0,0);color:#fff;
+      font:700 12px/1 -apple-system,sans-serif;padding:2px 4px;border-radius:4px}
+    #mt-ui #mt-set,#mt-ui #mt-box{width:calc(34px*var(--mt-s,1));height:calc(34px*var(--mt-s,1));font-size:calc(16px*var(--mt-s,1));opacity:.8}
     #mt-ui #mt-go.mt-busy{background:rgba(40,90,200,.9)}
     #mt-menu{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);z-index:2147483647;width:min(300px,86vw);
       background:rgba(28,28,30,.96);color:#fff;border-radius:16px;padding:14px;box-shadow:0 8px 30px rgba(0,0,0,.5);
@@ -79,10 +86,11 @@
 
   const ui = document.createElement('div');
   ui.id = 'mt-ui';
-  ui.innerHTML = '<button id="mt-set" aria-label="設定">⚙︎</button><button id="mt-go" aria-label="翻譯">譯</button>';
+  ui.innerHTML = '<button id="mt-box" aria-label="框出文字範圍">框</button><button id="mt-set" aria-label="設定">⚙︎</button><button id="mt-go" aria-label="翻譯">譯</button>';
   document.body.appendChild(ui);
   const goBtn = ui.querySelector('#mt-go');
   const setBtn = ui.querySelector('#mt-set');
+  const boxBtn = ui.querySelector('#mt-box');
 
   const toastEl = document.createElement('div');
   toastEl.id = 'mt-toast';
@@ -817,24 +825,26 @@
 
   // 每一幀跟著圖片移動（捲動、翻頁、縮放都能對齊）
   function tick() {
-    for (const [el, st] of results) {
-      if (!el.isConnected || (st.src && srcOf(el) !== st.src)) {
-        st.layer.remove();
-        results.delete(el);
-        continue;
-      }
-      const r = contentRect(el);
-      const onScreen = r.width > 0 && r.height > 0 && r.left < innerWidth && r.left + r.width > 0 &&
-        r.top < innerHeight && r.top + r.height > 0;
-      if (!st.shown || !onScreen) { st.layer.style.display = 'none'; continue; }
-      st.layer.style.display = '';
-      st.layer.style.transform = `translate(${r.left}px, ${r.top}px)`;
-      if (Math.abs(r.width - st.lastW) > 0.5 || Math.abs(r.height - st.lastH) > 0.5) {
-        st.layer.style.width = r.width + 'px';
-        st.layer.style.height = r.height + 'px';
-        st.lastW = r.width;
-        st.lastH = r.height;
-        layoutBubbles(st.layer, r.width, r.height);
+    for (const map of [results, boxViews]) {
+      for (const [el, st] of map) {
+        if (!el.isConnected || (st.src && srcOf(el) !== st.src)) {
+          st.layer.remove();
+          map.delete(el);
+          continue;
+        }
+        const r = contentRect(el);
+        const onScreen = r.width > 0 && r.height > 0 && r.left < innerWidth && r.left + r.width > 0 &&
+          r.top < innerHeight && r.top + r.height > 0;
+        if (!st.shown || !onScreen) { st.layer.style.display = 'none'; continue; }
+        st.layer.style.display = '';
+        st.layer.style.transform = `translate(${r.left}px, ${r.top}px)`;
+        if (Math.abs(r.width - st.lastW) > 0.5 || Math.abs(r.height - st.lastH) > 0.5) {
+          st.layer.style.width = r.width + 'px';
+          st.layer.style.height = r.height + 'px';
+          st.lastW = r.width;
+          st.lastH = r.height;
+          if (map === results) layoutBubbles(st.layer, r.width, r.height);
+        }
       }
     }
     requestAnimationFrame(tick);
@@ -922,7 +932,7 @@
   try { uiPos = JSON.parse(await GM.getValue('uiPos', '') || 'null'); } catch (_) { uiPos = null; }
 
   function uiSize() {
-    return { w: 52 * uiScale, h: (52 + 34 + 8) * uiScale };
+    return { w: 52 * uiScale, h: (52 + (34 + 8) * 2) * uiScale };
   }
   function applyUi() {
     ui.style.setProperty('--mt-s', uiScale);
@@ -1013,17 +1023,75 @@
     document.body.appendChild(m);
   }
 
-  async function onGo() {
-    if (!cfg.apiKey) {
-      await askKey();
-      if (!cfg.apiKey) return;
+  // ---------- 「框」按鈕：只在本機偵測，框出可能是文字的範圍（不呼叫 AI） ----------
+  // 紅框（方形旁白框是實線）：偵測到的區域和送給 AI 的編號；橘框：從 L 形拆開的框
+  // 藍色虛線：譯文實際會放的範圍
+  async function showBoxes(el) {
+    const st = { layer: makeLayer(), src: srcOf(el), shown: true, lastW: 0, lastH: 0 };
+    boxViews.set(el, st);
+    try {
+      const { canvas } = await imageBase64(el);
+      const A = analyzePage(canvas);
+      if (!A) throw new Error('這張圖無法分析');
+      const pct = (v, total) => (v / total) * 100 + '%';
+      A.cands.forEach((cd, k) => {
+        const b = document.createElement('div');
+        b.className = 'mt-box' + (cd.split ? ' mt-split' : '');
+        Object.assign(b.style, {
+          left: pct(cd.minX, A.w), top: pct(cd.minY, A.h),
+          width: pct(cd.maxX - cd.minX + 1, A.w), height: pct(cd.maxY - cd.minY + 1, A.h),
+        });
+        const n = document.createElement('span');
+        n.className = 'mt-num';
+        n.textContent = k + 1;
+        b.appendChild(n);
+        const [y0, x0, y1, x1] = A.regionBox(cd).box;
+        const f = document.createElement('div');
+        f.className = 'mt-fill';
+        Object.assign(f.style, { left: x0 / 10 + '%', top: y0 / 10 + '%', width: (x1 - x0) / 10 + '%', height: (y1 - y0) / 10 + '%' });
+        st.layer.append(f, b);
+      });
+      return A.cands.length;
+    } catch (e) {
+      st.layer.remove();
+      boxViews.delete(el);
+      throw e;
     }
-    const vis = candidates()
+  }
+  async function onBox() {
+    // 已經框過：清掉
+    if (boxViews.size) {
+      for (const st of boxViews.values()) st.layer.remove();
+      boxViews.clear();
+      boxBtn.classList.remove('mt-on');
+      return;
+    }
+    const vis = visiblePages();
+    if (!vis.length) return toast('畫面上找不到漫畫圖片');
+    boxBtn.classList.add('mt-on');
+    let total = 0;
+    for (const el of vis) {
+      try { total += await showBoxes(el); } catch (e) { toast(e.message || String(e), 6000); }
+    }
+    if (!boxViews.size) boxBtn.classList.remove('mt-on');
+    else toast(`找到 ${total} 個可能的文字範圍\n紅框＝偵測範圍，藍虛線＝譯文位置`, 3000);
+  }
+
+  function visiblePages() {
+    return candidates()
       .map((el) => ({ el, a: visibleArea(el) }))
       .filter((o) => o.a > innerWidth * innerHeight * 0.15)
       .sort((p, q) => q.a - p.a)
       .slice(0, MAX_PAGES_PER_TAP)
       .map((o) => o.el);
+  }
+
+  async function onGo() {
+    if (!cfg.apiKey) {
+      await askKey();
+      if (!cfg.apiKey) return;
+    }
+    const vis = visiblePages();
     if (!vis.length) return toast('畫面上找不到漫畫圖片');
 
     const todo = vis.filter((el) => !results.has(el) && !busy.has(el));
@@ -1038,5 +1106,6 @@
   }
 
   goBtn.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); if (!justDragged) onGo(); });
+  boxBtn.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); if (!justDragged) onBox(); });
   setBtn.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); if (!justDragged) openMenu(); });
 })();
