@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         漫畫 AI 翻譯（Gemini）
 // @namespace    manga-ai-translate
-// @version      2.1.1
+// @version      2.1.2
 // @description  把漫畫圖片裡的日文翻成繁體中文，直接蓋在對話框上
 // @match        *://*/*
 // @grant        GM.xmlHttpRequest
@@ -416,19 +416,58 @@
     for (let i = 0; i < w * h; i++) if (white[i] && !label[i]) flood(i);
 
     // 方形旁白框的四個角落是框內的白色；橢圓對話框的角落在框外
-    function shapeOf(id) {
+    // 回傳 [左上, 右上, 左下, 右下] 四個角落是不是在區域裡
+    function cornersOf(id) {
       const r = regions[id];
       const dx = Math.max(1, Math.round((r.maxX - r.minX) * 0.06)), dy = Math.max(1, Math.round((r.maxY - r.minY) * 0.06));
-      let corners = 0;
-      for (const [cx, cy, sx, sy] of [[r.minX, r.minY, 1, 1], [r.maxX, r.minY, -1, 1], [r.minX, r.maxY, 1, -1], [r.maxX, r.maxY, -1, -1]]) {
-        let hit = false;
-        for (let k = 0; k <= 2 && !hit; k++) for (let m = 0; m <= 2 && !hit; m++) {
+      return [[r.minX, r.minY, 1, 1], [r.maxX, r.minY, -1, 1], [r.minX, r.maxY, 1, -1], [r.maxX, r.maxY, -1, -1]].map(([cx, cy, sx, sy]) => {
+        for (let k = 0; k <= 2; k++) for (let m = 0; m <= 2; m++) {
           const x = cx + sx * (dx + k), y = cy + sy * (dy + m);
-          if (label[y * w + x] === id) hit = true;
+          if (label[y * w + x] === id) return true;
         }
-        if (hit) corners++;
+        return false;
+      });
+    }
+    function shapeOf(id) {
+      return cornersOf(id).filter(Boolean).length >= 3 ? 'rect' : 'ellipse';
+    }
+
+    // 兩個方形旁白框疊在一起時會連成一塊 L 形的白色區域：拆回兩個框
+    // （一組對角在區域裡、另一組對角在外面，就是 L 形）
+    function splitL(cd) {
+      const id = cd.region, r = regions[id];
+      const bw = r.maxX - r.minX + 1, bh = r.maxY - r.minY + 1;
+      if (r.n / (bw * bh) > 0.85) return null;
+      const [tl, tr, bl, br] = cornersOf(id);
+      if (!((tr && bl && !tl && !br) || (tl && br && !tr && !bl))) return null;
+      const bx = Math.max(2, Math.round(bw * 0.04)), by = Math.max(2, Math.round(bh * 0.04));
+      // 在一條帶狀範圍裡找區域像素的最左／最右／最上／最下
+      const extent = (x0, y0, x1, y1, pick) => {
+        let best = null;
+        for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+          if (label[y * w + x] !== id) continue;
+          const v = pick === 'minX' || pick === 'maxX' ? x : y;
+          if (best === null || (pick[1] === 'i' ? v < best : v > best)) best = v;
+        }
+        return best;
+      };
+      const top = [r.minY, r.minY + by], bottom = [r.maxY - by, r.maxY];
+      const left = [r.minX, r.minX + bx], right = [r.maxX - bx, r.maxX];
+      let a, b;
+      if (tr) {
+        // 右上一個框、左下一個框
+        a = { minX: extent(r.minX, top[0], r.maxX, top[1], 'minX'), minY: r.minY, maxX: r.maxX, maxY: extent(right[0], r.minY, right[1], r.maxY, 'maxY') };
+        b = { minX: r.minX, minY: extent(left[0], r.minY, left[1], r.maxY, 'minY'), maxX: extent(r.minX, bottom[0], r.maxX, bottom[1], 'maxX'), maxY: r.maxY };
+      } else {
+        // 左上一個框、右下一個框
+        a = { minX: r.minX, minY: r.minY, maxX: extent(r.minX, top[0], r.maxX, top[1], 'maxX'), maxY: extent(left[0], r.minY, left[1], r.maxY, 'maxY') };
+        b = { minX: extent(r.minX, bottom[0], r.maxX, bottom[1], 'minX'), minY: extent(right[0], r.minY, right[1], r.maxY, 'minY'), maxX: r.maxX, maxY: r.maxY };
       }
-      return corners >= 3 ? 'rect' : 'ellipse';
+      if ([a, b].some((q) => Object.values(q).some((v) => v === null))) return null;
+      // 兩個框都要明顯比整塊小，才是真的 L 形，不是邊緣有點缺角的單一框
+      const ok = (q) => q.maxX - q.minX + 1 < bw * 0.85 && q.maxY - q.minY + 1 < bh * 0.85 && q.maxX - q.minX >= 12 && q.maxY - q.minY >= 12;
+      if (!ok(a) || !ok(b)) return null;
+      return [a, b].map((q) => ({ region: id, ...q, shape: 'rect', split: true }));
     }
 
     // 篩出像對話框的區域：大小適中、大部分是白色、中間有字
@@ -471,21 +510,49 @@
     });
     cands.length = 0;
     cands.push(...kept);
+    // 每個候選框記下自己的範圍（下面合併、拆開時會改）
+    for (const cd of cands) {
+      const r = regions[cd.region];
+      Object.assign(cd, { minX: r.minX, minY: r.minY, maxX: r.maxX, maxY: r.maxY });
+    }
+    // 對話框跨過分格線時，修補的分格線會把它切開，線的另一邊剩下一小條：併回旁邊的大框
+    for (const a of [...cands]) {
+      const aw = a.maxX - a.minX + 1, ah = a.maxY - a.minY + 1;
+      const big = cands.find((b) => {
+        if (b === a || area(b) < area(a) * 3) return false;
+        const ox = Math.min(a.maxX, b.maxX) - Math.max(a.minX, b.minX) + 1;
+        const oy = Math.min(a.maxY, b.maxY) - Math.max(a.minY, b.minY) + 1;
+        const gapY = Math.max(a.minY - b.maxY, b.minY - a.maxY);
+        const gapX = Math.max(a.minX - b.maxX, b.minX - a.maxX);
+        return (ox >= aw * 0.8 && gapY <= 4 && ah < (b.maxY - b.minY + 1) * 0.25) ||
+          (oy >= ah * 0.8 && gapX <= 4 && aw < (b.maxX - b.minX + 1) * 0.25);
+      });
+      if (!big) continue;
+      big.minX = Math.min(big.minX, a.minX);
+      big.minY = Math.min(big.minY, a.minY);
+      big.maxX = Math.max(big.maxX, a.maxX);
+      big.maxY = Math.max(big.maxY, a.maxY);
+      cands.splice(cands.indexOf(a), 1);
+    }
+    // L 形的區域拆成兩個框
+    for (let k = cands.length - 1; k >= 0; k--) {
+      const parts = splitL(cands[k]);
+      if (parts) cands.splice(k, 1, ...parts);
+    }
     // 照日漫閱讀順序編號（大致由上到下、由右到左），最多 60 個
-    cands.sort((a, b) => {
-      const ra = regions[a.region], rb = regions[b.region];
+    cands.sort((ra, rb) => {
       const rowA = Math.round(ra.minY / (h / 12)), rowB = Math.round(rb.minY / (h / 12));
       return rowA - rowB || rb.maxX - ra.maxX;
     });
     cands.splice(60);
 
     // 區域換成 0-1000 的框；往內縮一點才不會蓋到外框
-    function regionBox(id) {
-      const r = regions[id];
-      let { minX, minY, maxX, maxY } = r;
-      const shape = shapeOf(id);
+    function regionBox(cd) {
+      let { minX, minY, maxX, maxY } = cd;
+      const shape = cd.shape || shapeOf(cd.region);
       // 方形旁白框：貼著外框的那一行字會把一小條白色切出去，往外延伸到外框線為止
-      if (shape === 'rect') {
+      // （拆開的 L 形框不往外延伸，不然會延伸進另一個框）
+      if (shape === 'rect' && !cd.split) {
         const strip = (x0, y0, x1, y1) => {
           let wt = 0, dk = 0, t = 0;
           for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
@@ -539,7 +606,25 @@
       return best;
     }
 
-    return { cands, regions, w, h, regionBox, snapText };
+    // 找到的區域對應到哪個候選框；一個區域拆成兩個框時，選跟 AI 給的框重疊最多的
+    const extra = new Map();
+    function candFor(id, b) {
+      const list = cands.filter((cd) => cd.region === id);
+      if (!list.length) {
+        if (!extra.has(id)) {
+          const r = regions[id];
+          extra.set(id, { region: id, minX: r.minX, minY: r.minY, maxX: r.maxX, maxY: r.maxY });
+        }
+        return extra.get(id);
+      }
+      const [y0, x0, y1, x1] = normBox(b);
+      const bx0 = (x0 / 1000) * (w - 1), bx1 = (x1 / 1000) * (w - 1);
+      const by0 = (y0 / 1000) * (h - 1), by1 = (y1 / 1000) * (h - 1);
+      const overlap = (cd) => Math.max(0, Math.min(bx1, cd.maxX) - Math.max(bx0, cd.minX)) * Math.max(0, Math.min(by1, cd.maxY) - Math.max(by0, cd.minY));
+      return list.reduce((p, q) => (overlap(q) > overlap(p) ? q : p));
+    }
+
+    return { cands, w, h, regionBox, snapText, candFor };
   }
 
   // 在要送給 AI 的圖上畫出候選對話框的紅框和編號
@@ -557,8 +642,7 @@
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       A.cands.forEach((cd, k) => {
-        const r = A.regions[cd.region];
-        const x0 = r.minX * sx, y0 = r.minY * sy, x1 = (r.maxX + 1) * sx, y1 = (r.maxY + 1) * sy;
+        const x0 = cd.minX * sx, y0 = cd.minY * sy, x1 = (cd.maxX + 1) * sx, y1 = (cd.maxY + 1) * sy;
         ctx.strokeStyle = 'rgba(230,0,0,.9)';
         ctx.strokeRect(x0, y0, x1 - x0, y1 - y0);
         const num = String(k + 1);
@@ -580,8 +664,11 @@
     const byRegion = new Map();
     for (const it of items) {
       const id = Number(it.id) || 0;
-      let region = A && id > 0 && A.cands[id - 1] ? A.cands[id - 1].region : 0;
-      if (!region && A && validBox(it.box_2d)) region = A.snapText(it.box_2d);
+      let region = A && id > 0 && A.cands[id - 1] ? A.cands[id - 1] : null;
+      if (!region && A && validBox(it.box_2d)) {
+        const rid = A.snapText(it.box_2d);
+        if (rid) region = A.candFor(rid, it.box_2d);
+      }
       if (!region) {
         if (validBox(it.box_2d)) out.push({ ...it, box_2d: normBox(it.box_2d) });
         continue;
