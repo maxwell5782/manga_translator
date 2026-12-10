@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         漫畫 AI 翻譯（Gemini）
 // @namespace    manga-ai-translate
-// @version      2.2.1
+// @version      2.2.3
 // @description  把漫畫圖片裡的日文翻成繁體中文，直接蓋在對話框上
 // @match        *://*/*
 // @grant        GM.xmlHttpRequest
@@ -486,10 +486,12 @@
       const bw = r.maxX - r.minX + 1, bh = r.maxY - r.minY + 1;
       const seen = new Uint8Array(bw * bh);
       const stack = [];
+      let opened = 0;
       const open = (x, y) => {
         const j = y * bw + x;
         if (seen[j] || label[(r.minY + y) * w + r.minX + x] === id) return;
         seen[j] = 1;
+        opened++;
         stack.push(j);
       };
       const fill = () => {
@@ -505,23 +507,30 @@
       for (let x = 0; x < bw; x++) { open(x, 0); open(x, bh - 1); }
       for (let y = 0; y < bh; y++) { open(0, y); open(bw - 1, y); }
       fill();
+      const outside = opened;
       // 外輪廓：區域像素旁邊就是外面（或框的邊界）
       let per = 0;
       for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) {
         if (label[(r.minY + y) * w + r.minX + x] !== id) continue;
         if (x === 0 || y === 0 || x === bw - 1 || y === bh - 1 || seen[y * bw + x - 1] || seen[y * bw + x + 1] || seen[(y - 1) * bw + x] || seen[(y + 1) * bw + x]) per++;
       }
-      let outside = 0;
-      for (let j = 0; j < seen.length; j++) outside += seen[j];
-      let holes = 0;
+      // 一個個的洞；太小的（1、2 個像素）通常是網點或雜訊，不是字
+      let holes = 0, textHoles = 0, holeArea = 0;
       for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) {
         if (seen[y * bw + x] || label[(r.minY + y) * w + r.minX + x] === id) continue;
-        holes++;
+        const before = opened;
         open(x, y);
         fill();
+        const size = opened - before;
+        holes++;
+        holeArea += size;
+        if (size >= 3) textHoles++;
       }
       const rectPer = 2 * (bw + bh);
-      return { holes, jagged: (per * per * bw * bh) / (Math.max(1, bw * bh - outside) * rectPer * rectPer) };
+      return {
+        holes, textHoles, holeRatio: holeArea / Math.max(1, r.n + holeArea),
+        jagged: (per * per * bw * bh) / (Math.max(1, bw * bh - outside) * rectPer * rectPer),
+      };
     }
 
     // 篩出像對話框的區域：大小適中、大部分是白色、中間有字
@@ -549,9 +558,11 @@
       if (tot && mid / tot > 0.1 && mid > dark * 1.5) continue;
       // 字會在白色區域裡留下一個個被白色包圍的「洞」；頭髮、衣服的反光、細長縫隙這類區域幾乎沒有
       const hs = holesOf(id, r);
-      if (hs.holes < 2) continue;
+      // 字會留下夠大的洞，而且洞大多是字；空白牆壁、網點背景只有一堆 1、2 個像素的雜點
+      if (hs.textHoles < 2 || hs.textHoles < hs.holes * 0.5 || hs.holeRatio < 0.022) continue;
       // 輪廓太曲折的是頭髮、臉或分格背景，不是對話框
-      if (hs.jagged > 1.7) continue;
+      // （小的方形旁白框除外：貼著框線的字會在輪廓上咬出缺口，但四個角還是完整的；整格分格背景太大，不算）
+      if (hs.jagged > 1.7 && !(shapeOf(id) === 'rect' && area < w * h * 0.05)) continue;
       cands.push({ region: id });
     }
     // 大部分落在另一個較大候選框裡的小區域（對話框旁邊的縫隙）拿掉，避免編號疊在一起
