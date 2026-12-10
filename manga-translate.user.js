@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         漫畫 AI 翻譯（Gemini）
 // @namespace    manga-ai-translate
-// @version      2.6.1
+// @version      2.7.0
 // @description  把漫畫圖片裡的日文翻成繁體中文，直接蓋在對話框上
 // @match        *://*/*
 // @require      https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort.webgpu.min.js
@@ -32,9 +32,10 @@
     apiKey: await GM.getValue('apiKey', ''),
     model: await GM.getValue('model', DEFAULT_MODEL),
     scope: await GM.getValue('scope', 'follow'), // 翻譯範圍：'follow'（跟著捲動）、'all'（整話）、'screen'（畫面上的頁）
-    detector: await GM.getValue('detector', IS_MOBILE ? 'rules' : 'ai'),
+    detector: await GM.getValue('detector', IS_MOBILE ? 'rules' : 'ai'), // 找字方式：'ai'（comic-text-detector 模型）或 'rules'（analyzePage）
     ctdScore: Number(await GM.getValue('ctdScore', '0.4')) || 0.4, // AI 找字的信心門檻：越低框越多
-    ctdNms: Number(await GM.getValue('ctdNms', '0.35')) || 0.35,   // 兩個框重疊超過這個比例就只留一個 // 找字方式：'ai'（comic-text-detector 模型）或 'rules'（analyzePage）
+    ctdNms: Number(await GM.getValue('ctdNms', '0.35')) || 0.35,   // 兩個框重疊超過這個比例就只留一個
+    ctdSplit: (await GM.getValue('ctdSplit', 'on')) === 'on',       // 連在一起的對話框（雙泡）被框成一塊時拆開
   };
 
   const results = new Map(); // element -> { layer, src, shown, lastW, lastH }
@@ -878,6 +879,151 @@
     return out;
   }
 
+  // 模型偶爾把連在一起的兩個對話框（雙泡、三泡）框成一塊。拆開的條件：
+  // 1. 框裡的直書字依「行」分組：相鄰兩行上下範圍重疊不到一半，就是不同組（可能在不同的泡泡）
+  // 2. 兩組之間的白色區域有「頸部」：連接兩組最寬的路徑，最窄處不到兩邊泡泡寬度的一半
+  //    （同一個圓泡泡裡排成階梯狀的字沒有頸部，不會被拆）
+  // 全部在模型的 1024×1024 輸入圖上算：x 是輸入（CHW，0–1），seg 是文字像素的機率
+  const SPLIT_NECK = 0.5;
+  function ctdSplitBoxes(boxes, x, seg, r, H) {
+    const S = CTD.S, N = S * S;
+    const out = [];
+    for (const b of boxes) {
+      const parts = ctdSplitOne([b.x * r, b.y * r, b.w * r, b.h * r], x, seg, S, N);
+      if (parts.length < 2) { out.push(b); continue; }
+      for (const q of parts) out.push({ x: q[0] / r, y: q[1] / r, w: q[2] / r, h: q[3] / r });
+    }
+    out.sort((a, b) => Math.round(a.y / (H / 12)) - Math.round(b.y / (H / 12)) || (b.x + b.w) - (a.x + a.w));
+    return out;
+  }
+  function ctdSplitOne(b, x, seg, S, N) {
+    const x0 = Math.max(0, Math.floor(b[0])), y0 = Math.max(0, Math.floor(b[1]));
+    const x1 = Math.min(S, Math.ceil(b[0] + b[2])), y1 = Math.min(S, Math.ceil(b[1] + b[3]));
+    const bw = x1 - x0, bh = y1 - y0;
+    if (bw < 4 || bh < 4) return [b];
+    const isText = (X, Y) => seg[Y * S + X] > 0.3;
+    // 1. 一行一行（每個 x 至少 2 個文字像素算有字）
+    const cols = [];
+    let total = 0;
+    for (let i = 0; i < bw;) {
+      let n = 0;
+      for (let j = 0; j < bh; j++) if (isText(x0 + i, y0 + j)) n++;
+      if (n < 2) { i++; continue; }
+      const c = { x0: i, x1: i, y0: bh, y1: -1, n: 0 };
+      for (; i < bw; i++) {
+        let k = 0;
+        for (let j = 0; j < bh; j++) if (isText(x0 + i, y0 + j)) { k++; if (j < c.y0) c.y0 = j; if (j > c.y1) c.y1 = j; }
+        if (k < 2) break;
+        c.x1 = i;
+        c.n += k;
+      }
+      total += c.n;
+      cols.push(c);
+    }
+    if (total < 30 || cols.length < 2) return [b];
+    const groups = [{ ...cols[cols.length - 1] }]; // 由右到左
+    for (let k = cols.length - 2; k >= 0; k--) {
+      const g = groups[groups.length - 1], c = cols[k];
+      const ov = Math.min(g.y1, c.y1) - Math.max(g.y0, c.y0);
+      if (ov >= 0.5 * Math.min(g.y1 - g.y0, c.y1 - c.y0)) {
+        g.x0 = Math.min(g.x0, c.x0); g.y0 = Math.min(g.y0, c.y0); g.y1 = Math.max(g.y1, c.y1); g.n += c.n;
+      } else groups.push({ ...c });
+    }
+    const gs = groups.filter((g) => g.n >= total * 0.15);
+    if (gs.length < 2) return [b];
+    // 2. 白色區域（白底或字）的距離圖，範圍比框大一點（泡泡會超出字的範圍）
+    const M = Math.round(Math.max(bw, bh) * 0.15);
+    const X0 = Math.max(0, x0 - M), Y0 = Math.max(0, y0 - M), X1 = Math.min(S, x1 + M), Y1 = Math.min(S, y1 + M);
+    const w = X1 - X0, h = Y1 - Y0, INF = 1e9;
+    const dist = new Float32Array(w * h);
+    for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) {
+      const p = (Y0 + j) * S + X0 + i;
+      const gray = (0.299 * x[p] + 0.587 * x[N + p] + 0.114 * x[2 * N + p]) * 255;
+      dist[j * w + i] = gray >= 170 || seg[p] > 0.3 ? INF : 0;
+    }
+    const A = 0.955, B = 1.3693; // 跟 OpenCV DIST_L2（3×3）一樣的權重
+    for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) {
+      const k = j * w + i;
+      let d = dist[k];
+      if (!d) continue;
+      if (i > 0) d = Math.min(d, dist[k - 1] + A);
+      if (j > 0) {
+        d = Math.min(d, dist[k - w] + A);
+        if (i > 0) d = Math.min(d, dist[k - w - 1] + B);
+        if (i < w - 1) d = Math.min(d, dist[k - w + 1] + B);
+      }
+      dist[k] = d;
+    }
+    for (let j = h - 1; j >= 0; j--) for (let i = w - 1; i >= 0; i--) {
+      const k = j * w + i;
+      let d = dist[k];
+      if (!d) continue;
+      if (i < w - 1) d = Math.min(d, dist[k + 1] + A);
+      if (j < h - 1) {
+        d = Math.min(d, dist[k + w] + A);
+        if (i < w - 1) d = Math.min(d, dist[k + w + 1] + B);
+        if (i > 0) d = Math.min(d, dist[k + w - 1] + B);
+      }
+      dist[k] = d;
+    }
+    // 一塊字裡離邊界最遠的點（它所在泡泡的中心附近）
+    const seedOf = (g) => {
+      let best = -1, bv = -1;
+      for (let j = g.y0; j <= g.y1; j++) for (let i = g.x0; i <= g.x1; i++) {
+        const k = (y0 - Y0 + j) * w + (x0 - X0 + i);
+        if (dist[k] > bv) { bv = dist[k]; best = k; }
+      }
+      return best;
+    };
+    const seeds = gs.map(seedOf);
+    const seen = new Uint8Array(w * h), queue = new Int32Array(w * h);
+    const reach = (a, c, t) => { // 只走 dist ≥ t 的地方，a 走得到 c 嗎（4 連通）
+      seen.fill(0);
+      let head = 0, tail = 0;
+      queue[tail++] = a; seen[a] = 1;
+      while (head < tail) {
+        const k = queue[head++];
+        if (k === c) return true;
+        const i = k % w;
+        for (const n of [i > 0 ? k - 1 : -1, i < w - 1 ? k + 1 : -1, k - w, k + w]) {
+          if (n < 0 || n >= w * h || seen[n] || dist[n] < t) continue;
+          seen[n] = 1; queue[tail++] = n;
+        }
+      }
+      return false;
+    };
+    const neck = (a, c) => {
+      let lo = 0, hi = Math.min(dist[a], dist[c]);
+      if (hi >= INF / 2) return INF; // 整片都是白的
+      for (let it = 0; it < 10; it++) {
+        const mid = (lo + hi) / 2;
+        if (reach(a, c, mid)) lo = mid; else hi = mid;
+      }
+      return lo;
+    };
+    // 相鄰兩組之間有頸部，就是不同的泡泡
+    const lobes = [seeds[0]];
+    for (let k = 1; k < gs.length; k++) {
+      const a = seeds[k - 1], c = seeds[k];
+      if (neck(a, c) < SPLIT_NECK * Math.min(dist[a], dist[c])) lobes.push(c);
+    }
+    if (lobes.length < 2) return [b];
+    // 每一行分給跟它連得最寬的泡泡（分組時可能把隔壁泡泡的一行併進來）
+    const keep = lobes.map(() => []);
+    for (const c of cols) {
+      const sc = seedOf(c);
+      let best = 0, bv = -1;
+      lobes.forEach((l, k) => { const v = neck(sc, l); if (v > bv) { bv = v; best = k; } });
+      keep[best].push(c);
+    }
+    if (keep.filter((grp) => grp.length).length < 2) return [b];
+    return keep.filter((grp) => grp.length).map((grp) => {
+      const gx0 = Math.min(...grp.map((g) => g.x0)), gx1 = Math.max(...grp.map((g) => g.x1));
+      const gy0 = Math.min(...grp.map((g) => g.y0)), gy1 = Math.max(...grp.map((g) => g.y1));
+      return [x0 + gx0 - 1, y0 + gy0 - 1, gx1 - gx0 + 3, gy1 - gy0 + 3];
+    });
+  }
+
   // 用模型找字。回傳跟 analyzePage 一樣的形狀；不能用就回傳 null（呼叫的地方退回規則）
   async function detectText(canvas, onStatus = () => {}) {
     if (cfg.detector !== 'ai' || CTD.failed) return null;
@@ -888,12 +1034,16 @@
       const W = canvas.width, H = canvas.height;
       const { x, r } = ctdInput(canvas);
       const job = CTD.queue.then(() => withTimeout(
-        sess.run({ images: new ort.Tensor('float32', x, [1, 3, CTD.S, CTD.S]) }, ['blk']),
+        sess.run({ images: new ort.Tensor('float32', x, [1, 3, CTD.S, CTD.S]) }, cfg.ctdSplit ? ['blk', 'seg'] : ['blk']),
         60000, '找字逾時'));
       CTD.queue = job.catch(() => {});
       const res = await job;
       const blk = typeof res.blk.getData === 'function' ? await res.blk.getData() : res.blk.data;
-      const boxes = ctdBoxes(blk, res.blk.dims[1], r, W, H, cfg.ctdScore, cfg.ctdNms);
+      let boxes = ctdBoxes(blk, res.blk.dims[1], r, W, H, cfg.ctdScore, cfg.ctdNms);
+      if (cfg.ctdSplit && boxes.length) {
+        const seg = typeof res.seg.getData === 'function' ? await res.seg.getData() : res.seg.data;
+        boxes = ctdSplitBoxes(boxes, x, seg, r, H);
+      }
       const cands = boxes.slice(0, 60).map((b) => {
         const cd = {
           minX: Math.max(0, Math.floor(b.x)), minY: Math.max(0, Math.floor(b.y)),
@@ -1261,6 +1411,8 @@
       ${numRow('ctdScore')}
       <div class="mt-label">AI 找字：重疊的框（標準 0.35；兩框重疊超過這個比例只留一個，越小越容易併成一個）</div>
       ${numRow('ctdNms')}
+      <div class="mt-label">AI 找字：連在一起的對話框被框成一塊時</div>
+      <div class="mt-row">${[['拆開', 'on'], ['不拆', 'off']].map(([n, v]) => `<button data-split="${v}" class="${(v === 'on') === cfg.ctdSplit ? 'mt-on' : ''}">${n}</button>`).join('')}</div>
       <div class="mt-label">翻譯</div>
       <button data-act="key">${cfg.apiKey ? '更換' : '設定'} API 金鑰</button>
       <button data-act="model">更換模型（目前：${cfg.model}）</button>
@@ -1287,6 +1439,13 @@
         CTD.failed = ''; // 重新選 AI 模型時再試一次
         await GM.setValue('detector', cfg.detector);
         m.querySelectorAll('[data-det]').forEach((x) => x.classList.toggle('mt-on', x === b));
+        refreshBoxes();
+        return;
+      }
+      if (b.dataset.split) {
+        cfg.ctdSplit = b.dataset.split === 'on';
+        await GM.setValue('ctdSplit', b.dataset.split);
+        m.querySelectorAll('[data-split]').forEach((x) => x.classList.toggle('mt-on', x === b));
         refreshBoxes();
         return;
       }
