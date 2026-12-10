@@ -218,23 +218,14 @@
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   // 伺服器忙碌（5xx）或額度暫滿（429）時自動重試，再不行就換備用模型
   const FALLBACK_MODELS = ['gemini-2.5-flash', 'gemini-flash-lite-latest']; // lite 最後才用：框的位置比較不準
-  // 記住上次成功的模型，下次先用它；超過 3 小時就再試一次主要模型（品質通常比較好）
-  const REMEMBER_MS = 3 * 60 * 60 * 1000;
-  async function rememberedModel() {
-    let saved = null;
-    try { saved = JSON.parse(await GM.getValue('goodModel2', '') || 'null'); } catch (_) { /* ignore */ }
-    if (!saved || !saved.name || Date.now() - saved.at > REMEMBER_MS) return null;
-    return saved.name;
-  }
   async function geminiWithRetry(b64, onRetry) {
-    const first = (await rememberedModel()) || cfg.model;
-    const models = [...new Set([first, cfg.model, ...FALLBACK_MODELS])];
+    // 一律先用設定的模型；失敗了才依序試備用模型
+    const models = [...new Set([cfg.model, ...FALLBACK_MODELS])];
     let lastErr;
     for (const model of models) {
       for (let attempt = 0; attempt < 3; attempt++) {
         try {
           const items = await gemini(b64, model);
-          await GM.setValue('goodModel2', model === cfg.model ? '' : JSON.stringify({ name: model, at: Date.now() }));
           return { items, model };
         } catch (e) {
           lastErr = e;
@@ -732,6 +723,7 @@
       if (!items.length) toast('這頁沒有找到需要翻譯的文字');
       else toast(`翻譯完成（${model}）`, 1500);
       addBubbles(st.layer, items);
+      if (model !== cfg.model) offerModel(model);
       st.lastW = st.lastH = 0; // 觸發重新排版
       history.push(items.map((i) => i.text).join(' / '));
       if (history.length > 10) history.shift();
@@ -763,11 +755,25 @@
   async function askModel() {
     const model = prompt('模型名稱（通常不用改）', cfg.model);
     if (model !== null && model.trim()) {
-      if (model.trim() !== cfg.model) await GM.setValue('goodModel2', '');
       cfg.model = model.trim();
       await GM.setValue('model', cfg.model);
       toast('模型已儲存');
     }
+  }
+
+  // 設定的模型失敗、改用備用模型成功時，問要不要把設定換成它
+  // 同一個頁面裡每個模型只問一次，避免同時翻譯多頁時連續跳出
+  const offeredModels = new Set();
+  function offerModel(model) {
+    if (offeredModels.has(model)) return;
+    offeredModels.add(model);
+    setTimeout(async () => {
+      if (model === cfg.model) return;
+      if (!confirm(`設定的模型「${cfg.model}」這次失敗了，改用「${model}」翻譯成功。\n\n要把設定換成「${model}」嗎？`)) return;
+      cfg.model = model;
+      await GM.setValue('model', cfg.model);
+      toast(`已改用「${model}」`);
+    }, 300); // 等譯文先畫出來再跳出詢問
   }
 
   // ---------- 按鈕大小與位置 ----------
