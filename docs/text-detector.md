@@ -1,5 +1,20 @@
 # 交接：用 comic-text-detector 在瀏覽器裡找字
 
+## 目前進度（2026-12-10，腳本 2.4.0）
+
+已接進腳本：`detectText(canvas)`（模型）→ 失敗就 `analyzePage(canvas)`（規則），入口是 `findText`。
+
+- onnxruntime-web 1.31.1，用 `@require` 載 `ort.webgpu.min.js`；`wasmPaths` 指到同版本的 jsDelivr。
+  它還會另外載 `ort-wasm-simd-threaded.asyncify.mjs` 和 `.wasm`（約 29 MB，WebGPU 也要用）。
+- 模型用 `GM.xmlHttpRequest` 下載，先試 GitHub，失敗再試 Hugging Face 的鏡像
+  `mayocream/comic-text-detector-onnx`（sha256 跟 GitHub 那份相同）。存在該網站的 IndexedDB（`mt-ctd`）。
+- 只取 `blk` 輸出；同一個 session 一次只跑一頁（排隊）。載入逾時 120 秒、每頁逾時 60 秒。
+- 手機／平板預設「規則」，電腦預設「AI 模型」；⚙︎ 可切換。
+- 實測（內建瀏覽器，WebGPU）：下載 95 MB 約 9 秒；建 session 約 1.4 秒；第一頁約 1.2 秒，之後每頁約 0.17 秒
+  （連前處理約 0.3 秒）。WASM 單執行緒一頁約 6 秒。zerosumonline 沒有 CSP。
+- 28 頁跟 `tools/run_ctd.py` 比對：框數、順序全部一致，座標差 1–3 像素（取整）。
+- 還沒做：把框擴張到對話框（譯文空間）、用 `seg` 只蓋原文、fp16 模型。
+
 這份文件給接手的人（或在使用者電腦上開的新 Claude 對話）看。
 目標：電腦瀏覽器（Chrome / Edge + Tampermonkey 或 Violentmonkey）看漫畫時，
 腳本直接在瀏覽器裡用 AI 模型找出文字位置，取代 `analyzePage` 的手寫規則。
@@ -88,4 +103,4 @@
 
 - 用繁體中文溝通。
 - 每次腳本有更新，把最新的 `manga-translate.user.js` 直接傳在對話裡讓使用者下載。
-- 工作分支：`claude/split-caption-boxes`（`main` 還沒合併這些改動）。
+- 工作分支：`claude/ctd-in-browser`（從 `main` 開，合併前要先問使用者）。
