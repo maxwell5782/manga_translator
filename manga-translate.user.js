@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         漫畫 AI 翻譯（Gemini）
 // @namespace    manga-ai-translate
-// @version      2.5.0
+// @version      2.6.0
 // @description  把漫畫圖片裡的日文翻成繁體中文，直接蓋在對話框上
 // @match        *://*/*
 // @require      https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort.webgpu.min.js
@@ -32,7 +32,9 @@
     apiKey: await GM.getValue('apiKey', ''),
     model: await GM.getValue('model', DEFAULT_MODEL),
     scope: await GM.getValue('scope', 'follow'), // 翻譯範圍：'follow'（跟著捲動）、'all'（整話）、'screen'（畫面上的頁）
-    detector: await GM.getValue('detector', IS_MOBILE ? 'rules' : 'ai'), // 找字方式：'ai'（comic-text-detector 模型）或 'rules'（analyzePage）
+    detector: await GM.getValue('detector', IS_MOBILE ? 'rules' : 'ai'),
+    ctdScore: Number(await GM.getValue('ctdScore', '0.4')) || 0.4, // AI 找字的信心門檻：越低框越多
+    ctdNms: Number(await GM.getValue('ctdNms', '0.35')) || 0.35,   // 兩個框重疊超過這個比例就只留一個 // 找字方式：'ai'（comic-text-detector 模型）或 'rules'（analyzePage）
   };
 
   const results = new Map(); // element -> { layer, src, shown, lastW, lastH }
@@ -72,7 +74,7 @@
     #mt-ui #mt-go.mt-auto{background:rgba(30,140,70,.9)}
     #mt-menu{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);z-index:2147483647;width:min(300px,86vw);
       background:rgba(28,28,30,.96);color:#fff;border-radius:16px;padding:14px;box-shadow:0 8px 30px rgba(0,0,0,.5);
-      font:15px/1.4 -apple-system,"PingFang TC",sans-serif;display:flex;flex-direction:column;gap:8px}
+      font:15px/1.4 -apple-system,"PingFang TC",sans-serif;display:flex;flex-direction:column;gap:8px;max-height:90vh;overflow-y:auto}
     #mt-menu .mt-title{font-weight:700;font-size:16px;text-align:center;margin-bottom:2px}
     #mt-menu .mt-row{display:flex;gap:6px}
     #mt-menu button{all:unset;flex:1;text-align:center;padding:10px 6px;border-radius:10px;background:rgba(255,255,255,.12);
@@ -843,13 +845,14 @@
     }
     return { x, r };
   }
-  // blk 每列 cx, cy, w, h, obj, cls0, cls1；分數 > 0.4、NMS（IoU 0.35），換回原圖座標，照閱讀順序排
-  function ctdBoxes(blk, rows, r, W, H) {
+  // blk 每列 cx, cy, w, h, obj, cls0, cls1；分數 > minScore、NMS（IoU > nms 的只留分數高的），換回原圖座標，照閱讀順序排
+  // 參考實作 tools/run_ctd.py 用的是 0.4 和 0.35（選單的「標準」）
+  function ctdBoxes(blk, rows, r, W, H, minScore = 0.4, nms = 0.35) {
     const cand = [];
     for (let i = 0; i < rows; i++) {
       const o = i * 7;
       const score = blk[o + 4] * Math.max(blk[o + 5], blk[o + 6]);
-      if (!(score > 0.4)) continue;
+      if (!(score > minScore)) continue;
       const bw = blk[o + 2], bh = blk[o + 3];
       cand.push({ x: blk[o] - bw / 2, y: blk[o + 1] - bh / 2, w: bw, h: bh, score });
     }
@@ -861,7 +864,7 @@
         const iy = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
         if (ix <= 0 || iy <= 0) return false;
         const inter = ix * iy;
-        return inter / (a.w * a.h + b.w * b.h - inter) > 0.35;
+        return inter / (a.w * a.h + b.w * b.h - inter) > nms;
       });
       if (!overlaps) keep.push(a);
     }
@@ -885,7 +888,7 @@
       CTD.queue = job.catch(() => {});
       const res = await job;
       const blk = typeof res.blk.getData === 'function' ? await res.blk.getData() : res.blk.data;
-      const boxes = ctdBoxes(blk, res.blk.dims[1], r, W, H);
+      const boxes = ctdBoxes(blk, res.blk.dims[1], r, W, H, cfg.ctdScore, cfg.ctdNms);
       const cands = boxes.slice(0, 60).map((b) => {
         const cd = {
           minX: Math.max(0, Math.floor(b.x)), minY: Math.max(0, Math.floor(b.y)),
@@ -1169,6 +1172,8 @@
   // ---------- 按鈕大小與位置 ----------
   const SIZES = [['小', 0.8], ['中', 1], ['大', 1.3], ['特大', 1.6]];
   const DETECTORS = [['AI 模型', 'ai'], ['規則', 'rules']];
+  const CTD_SCORES = [['多框一點', 0.25], ['標準', 0.4], ['少框一點', 0.55]];
+  const CTD_NMS = [['併成一個', 0.2], ['標準', 0.35], ['都留下', 0.5]];
   const SCOPES = [['跟著捲動', 'follow'], ['整話', 'all'], ['畫面上的頁', 'screen']];
   let uiScale = Number(await GM.getValue('uiScale', '1')) || 1;
   let uiPos = null; // { rx, ry }：左上角在畫面中的比例位置
@@ -1243,6 +1248,10 @@
       <div class="mt-row">${SCOPES.map(([n, v]) => `<button data-scope="${v}" class="${v === cfg.scope ? 'mt-on' : ''}">${n}</button>`).join('')}</div>
       <div class="mt-label">找字方式</div>
       <div class="mt-row">${DETECTORS.map(([n, v]) => `<button data-det="${v}" class="${v === cfg.detector ? 'mt-on' : ''}">${n}</button>`).join('')}</div>
+      <div class="mt-label">AI 找字：信心門檻（多框會多抓到淡的字，也會多框到圖）</div>
+      <div class="mt-row">${CTD_SCORES.map(([n, v]) => `<button data-score="${v}" class="${v === cfg.ctdScore ? 'mt-on' : ''}">${n}</button>`).join('')}</div>
+      <div class="mt-label">AI 找字：重疊的框</div>
+      <div class="mt-row">${CTD_NMS.map(([n, v]) => `<button data-nms="${v}" class="${v === cfg.ctdNms ? 'mt-on' : ''}">${n}</button>`).join('')}</div>
       <div class="mt-label">翻譯</div>
       <button data-act="key">${cfg.apiKey ? '更換' : '設定'} API 金鑰</button>
       <button data-act="model">更換模型（目前：${cfg.model}）</button>
@@ -1269,6 +1278,16 @@
         CTD.failed = ''; // 重新選 AI 模型時再試一次
         await GM.setValue('detector', cfg.detector);
         m.querySelectorAll('[data-det]').forEach((x) => x.classList.toggle('mt-on', x === b));
+        refreshBoxes();
+        return;
+      }
+      if (b.dataset.score || b.dataset.nms) {
+        const key = b.dataset.score ? 'ctdScore' : 'ctdNms';
+        cfg[key] = Number(b.dataset.score || b.dataset.nms);
+        await GM.setValue(key, String(cfg[key]));
+        const attr = b.dataset.score ? '[data-score]' : '[data-nms]';
+        m.querySelectorAll(attr).forEach((x) => x.classList.toggle('mt-on', x === b));
+        refreshBoxes();
         return;
       }
       const act = b.dataset.act;
@@ -1319,6 +1338,12 @@
       boxViews.delete(el);
       throw e;
     }
+  }
+  // 畫面上有「框」的結果時，改了找字設定就重新框一次，馬上看得到差別（已經翻好的頁不會重翻）
+  function refreshBoxes() {
+    if (!boxViews.size) return;
+    onBox(); // 清掉
+    onBox(); // 用新設定重新框
   }
   async function onBox() {
     // 已經框過：清掉
