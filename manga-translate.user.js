@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         漫畫 AI 翻譯（Gemini）
 // @namespace    manga-ai-translate
-// @version      2.2.3
+// @version      2.2.4
 // @description  把漫畫圖片裡的日文翻成繁體中文，直接蓋在對話框上
 // @match        *://*/*
 // @grant        GM.xmlHttpRequest
@@ -559,7 +559,8 @@
       // 字會在白色區域裡留下一個個被白色包圍的「洞」；頭髮、衣服的反光、細長縫隙這類區域幾乎沒有
       const hs = holesOf(id, r);
       // 字會留下夠大的洞，而且洞大多是字；空白牆壁、網點背景只有一堆 1、2 個像素的雜點
-      if (hs.textHoles < 2 || hs.textHoles < hs.holes * 0.5 || hs.holeRatio < 0.022) continue;
+      // （半透明的對話框看得到後面的線條，雜點很多，但字的洞夠多就算）
+      if (hs.textHoles < 2 || (hs.textHoles < 6 && hs.textHoles < hs.holes * 0.5) || hs.holeRatio < 0.022) continue;
       // 輪廓太曲折的是頭髮、臉或分格背景，不是對話框
       // （小的方形旁白框除外：貼著框線的字會在輪廓上咬出缺口，但四個角還是完整的；整格分格背景太大，不算）
       if (hs.jagged > 1.7 && !(shapeOf(id) === 'rect' && area < w * h * 0.05)) continue;
@@ -632,6 +633,26 @@
           }
           return t && dk < t * 0.6 && wt >= t * 0.2 && wt + dk >= t * 0.6; // 白底黑字，不是外框線或灰色的圖
         };
+        // 框線：一整條幾乎都是深色的直線或橫線（細的框線縮小後會變灰，所以門檻比較寬）
+        const isBorder = (x0, y0, x1, y1) => {
+          let dk = 0, t = 0;
+          for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) { t++; if (gray[y * w + x] < 170) dk++; }
+          return t && dk >= t * 0.8;
+        };
+        // 字貼著框線（或背景的直線被補進框裡）時，框會被切掉一大塊：一個框寬以內找得到框線，就直接延伸到框線
+        const toBorder = (from, step, limit, at) => {
+          for (let k = 1; k <= limit; k++) {
+            const v = from + step * k;
+            if (v < 0 || v >= (at === 'x' ? w : h)) return from;
+            if (at === 'x' ? isBorder(v, minY, v, maxY) : isBorder(minX, v, maxX, v)) return v - step;
+          }
+          return from;
+        };
+        const fx = maxX - minX + 1, fy = maxY - minY + 1;
+        minX = toBorder(minX, -1, fx, 'x');
+        maxX = toBorder(maxX, 1, fx, 'x');
+        minY = toBorder(minY, -1, fy, 'y');
+        maxY = toBorder(maxY, 1, fy, 'y');
         const mx = Math.ceil((maxX - minX) * 0.15), my = Math.ceil((maxY - minY) * 0.15);
         for (let k = 0; k < mx && minX > 0 && strip(minX - 1, minY, minX - 1, maxY); k++) minX--;
         for (let k = 0; k < mx && maxX < w - 1 && strip(maxX + 1, minY, maxX + 1, maxY); k++) maxX++;
@@ -642,7 +663,7 @@
       const rx0 = (minX / (w - 1)) * 1000, rx1 = (maxX / (w - 1)) * 1000;
       const k = shape === 'rect' ? 0.015 : 0.02;
       const ix = (rx1 - rx0) * k, iy = (ry1 - ry0) * k;
-      return { box: [ry0 + iy, rx0 + ix, ry1 - iy, rx1 - ix], shape };
+      return { box: [ry0 + iy, rx0 + ix, ry1 - iy, rx1 - ix], shape, outer: { minX, minY, maxX, maxY } };
     }
 
     // 沒有編號的文字：用 AI 給的框找附近的對話框（條件比較嚴格，避免對錯）
@@ -676,10 +697,18 @@
       return best;
     }
 
+    // 每個候選框延伸到外框線之後的完整範圍（畫給 AI 看的紅框用這個）
+    for (const cd of cands) cd.outer = regionBox(cd).outer;
+
     // 找到的區域對應到哪個候選框；一個區域拆成兩個框時，選跟 AI 給的框重疊最多的
     const extra = new Map();
     function candFor(id, b) {
-      const list = cands.filter((cd) => cd.region === id);
+      let list = cands.filter((cd) => cd.region === id);
+      // 不是候選框的區域，如果整塊落在某個候選框延伸後的範圍裡（例如被切出去的一行字），就算那個框的
+      if (!list.length) {
+        const r = regions[id];
+        list = cands.filter((cd) => r.minX >= cd.outer.minX - 1 && r.maxX <= cd.outer.maxX + 1 && r.minY >= cd.outer.minY - 1 && r.maxY <= cd.outer.maxY + 1);
+      }
       if (!list.length) {
         if (!extra.has(id)) {
           const r = regions[id];
@@ -712,7 +741,8 @@
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       A.cands.forEach((cd, k) => {
-        const x0 = cd.minX * sx, y0 = cd.minY * sy, x1 = (cd.maxX + 1) * sx, y1 = (cd.maxY + 1) * sy;
+        const o = cd.outer || cd;
+        const x0 = o.minX * sx, y0 = o.minY * sy, x1 = (o.maxX + 1) * sx, y1 = (o.maxY + 1) * sy;
         ctx.strokeStyle = 'rgba(230,0,0,.9)';
         ctx.strokeRect(x0, y0, x1 - x0, y1 - y0);
         const num = String(k + 1);
@@ -1051,9 +1081,10 @@
       A.cands.forEach((cd, k) => {
         const b = document.createElement('div');
         b.className = 'mt-box' + (cd.split ? ' mt-split' : '');
+        const o = cd.outer || cd;
         Object.assign(b.style, {
-          left: pct(cd.minX, A.w), top: pct(cd.minY, A.h),
-          width: pct(cd.maxX - cd.minX + 1, A.w), height: pct(cd.maxY - cd.minY + 1, A.h),
+          left: pct(o.minX, A.w), top: pct(o.minY, A.h),
+          width: pct(o.maxX - o.minX + 1, A.w), height: pct(o.maxY - o.minY + 1, A.h),
         });
         const n = document.createElement('span');
         n.className = 'mt-num';
