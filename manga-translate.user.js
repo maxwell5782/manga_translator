@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         漫畫 AI 翻譯（Gemini）
 // @namespace    manga-ai-translate
-// @version      2.1.0
+// @version      2.1.1
 // @description  把漫畫圖片裡的日文翻成繁體中文，直接蓋在對話框上
 // @match        *://*/*
 // @grant        GM.xmlHttpRequest
@@ -441,15 +441,19 @@
       if (area < minArea || area > maxArea || bw < 12 || bh < 12) continue;
       const fill = r.n / area;
       if (fill < 0.45) continue;
-      let dark = 0, tot = 0;
+      let dark = 0, mid = 0, tot = 0;
       for (let y = Math.round(r.minY + bh * 0.15); y <= r.maxY - bh * 0.15; y++) {
         for (let x = Math.round(r.minX + bw * 0.15); x <= r.maxX - bw * 0.15; x++) {
           tot++;
-          if (gray[y * w + x] < 128) dark++;
+          const g = gray[y * w + x];
+          if (g < 128) dark++;
+          else if (g < 215) mid++;
         }
       }
       const ratio = tot ? dark / tot : 0;
       if (ratio < 0.02 || ratio > 0.45) continue;
+      // 對話框裡是白底黑字，灰色只有字的邊緣一點點；臉、背景這類畫出來的白色區域有大量灰色的陰影和網點
+      if (tot && mid / tot > 0.1 && mid > dark * 1.5) continue;
       cands.push({ region: id });
     }
     // 大部分落在另一個較大候選框裡的小區域（對話框旁邊的縫隙）拿掉，避免編號疊在一起
