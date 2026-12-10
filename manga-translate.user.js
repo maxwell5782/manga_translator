@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         漫畫 AI 翻譯（Gemini）
 // @namespace    manga-ai-translate
-// @version      2.2.5
+// @version      2.3.0
 // @description  把漫畫圖片裡的日文翻成繁體中文，直接蓋在對話框上
 // @match        *://*/*
 // @grant        GM.xmlHttpRequest
@@ -58,7 +58,6 @@
     #mt-ui #mt-go{width:calc(52px*var(--mt-s,1));height:calc(52px*var(--mt-s,1));font-size:calc(22px*var(--mt-s,1));font-weight:700}
     #mt-ui #mt-box.mt-on{background:rgba(210,30,30,.9);opacity:1}
     .mt-box{position:absolute;box-sizing:border-box;border:2px solid rgba(230,0,0,.9)}
-    .mt-box.mt-split{border-color:rgba(255,140,0,.95)}
     .mt-fill{position:absolute;box-sizing:border-box;border:1.5px dashed rgba(0,110,255,.9);background:rgba(0,110,255,.08)}
     .mt-num{position:absolute;left:-2px;top:-2px;transform:translate(-35%,-35%);background:rgb(220,0,0);color:#fff;
       font:700 12px/1 -apple-system,sans-serif;padding:2px 4px;border-radius:4px}
@@ -192,9 +191,9 @@
       'You are translating one page of a Japanese manga into Traditional Chinese as used in Taiwan (繁體中文、台灣用語).',
       'Find every piece of text a reader needs: speech bubbles, thought bubbles, narration boxes, signs, and handwritten lines.',
       'Ignore furigana (the small ruby text beside kanji), page numbers, and staff credits.',
-      'Speech balloons and boxes that were detected automatically are outlined in red, with a red number label at their top-left corner. The red marks are not part of the manga: ignore them when reading.',
+      'Areas of text that were detected automatically are outlined in red, with a red number label at their top-left corner. The red marks are not part of the manga: ignore them when reading.',
       'For each piece of text return, in this order:',
-      '- id: the number of the red outline that contains this text, or 0 if the text is not inside any numbered outline. Read the number carefully.',
+      '- id: the number of the red outline around this text, or 0 if the text has no numbered outline. Read the number carefully.',
       '- box_2d: only when id is 0, [ymin, xmin, ymax, xmax] normalized to 0-1000 covering all of that text; when id is not 0, use [0, 0, 0, 0].',
       '- original: the Japanese text exactly as written (without furigana).',
       '- text: a natural, fluent translation that keeps each character\'s tone and is about as long as the original. Do not add explanations.',
@@ -347,7 +346,7 @@
   }
 
   function analyzePage(canvas) {
-    const S = Math.min(1, 700 / Math.max(canvas.width, canvas.height));
+    const S = Math.min(1, 1000 / Math.max(canvas.width, canvas.height));
     const w = Math.max(1, Math.round(canvas.width * S));
     const h = Math.max(1, Math.round(canvas.height * S));
     const c = document.createElement('canvas');
@@ -364,6 +363,7 @@
       gray[i] = data[p] * 0.3 + data[p + 1] * 0.59 + data[p + 2] * 0.11;
       white[i] = gray[i] >= 215 ? 1 : 0;
     }
+    // 白色區域（對話框、旁白框的內部）：用來把同一個對話框裡的字合成一塊，也決定譯文能放多大
     // 修補分格線：對話框常常「破格」跨出分格線，裡面就會和頁面外圍的白邊連在一起。
     // 找出又長又細的直線（分格線），把它被對話框打斷的缺口補上，對話框就會在分格線處封閉。
     const DARK = 100;
@@ -423,317 +423,260 @@
     }
     for (let i = 0; i < w * h; i++) if (white[i] && !label[i]) flood(i);
 
-    // 方形旁白框的四個角落是框內的白色；橢圓對話框的角落在框外
-    // 回傳 [左上, 右上, 左下, 右下] 四個角落是不是在區域裡
-    function cornersOf(id, r = regions[id]) {
-      const dx = Math.max(1, Math.round((r.maxX - r.minX) * 0.06)), dy = Math.max(1, Math.round((r.maxY - r.minY) * 0.06));
-      return [[r.minX, r.minY, 1, 1], [r.maxX, r.minY, -1, 1], [r.minX, r.maxY, 1, -1], [r.maxX, r.maxY, -1, -1]].map(([cx, cy, sx, sy]) => {
-        for (let k = 0; k <= 2; k++) for (let m = 0; m <= 2; m++) {
-          const x = cx + sx * (dx + k), y = cy + sy * (dy + m);
-          if (label[y * w + x] === id) return true;
+    // ---------- 找字 ----------
+    // 字是一顆顆小小的墨色塊，四周是底色（黑字白底；或白字黑底）。
+    // 頭髮、衣服、網點的墨色塊不是太大，就是四周是灰色的陰影和網點。
+    const comp = new Int32Array(w * h);
+    const glyphs = [];
+    const inkIn = new Map(); // 白色區域 → 裡面有幾筆墨色
+    const stack = new Int32Array(w * h);
+    function findGlyphs(isInk, isBg, invert) {
+      comp.fill(0);
+      let next = 1;
+      for (let s0 = 0; s0 < w * h; s0++) {
+        if (comp[s0] || !isInk(gray[s0])) continue;
+        const id = next++;
+        let top = 0, n = 0, minX = w, minY = h, maxX = 0, maxY = 0, big = false;
+        comp[s0] = id;
+        stack[top++] = s0;
+        while (top) {
+          const i = stack[--top];
+          n++;
+          const x = i % w, y = (i / w) | 0;
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+          for (let dy = -1; dy <= 1; dy++) {
+            const yy = y + dy;
+            if (yy < 0 || yy >= h) continue;
+            for (let dx = -1; dx <= 1; dx++) {
+              const xx = x + dx;
+              if (xx < 0 || xx >= w) continue;
+              const j = yy * w + xx;
+              if (!comp[j] && isInk(gray[j])) { comp[j] = id; stack[top++] = j; }
+            }
+          }
         }
-        return false;
-      });
-    }
-    function shapeOf(id) {
-      return cornersOf(id).filter(Boolean).length >= 3 ? 'rect' : 'ellipse';
-    }
-
-    // 兩個方形旁白框疊在一起時會連成一塊 L 形的白色區域：拆回兩個框
-    // （一組對角在區域裡、另一組對角在外面，就是 L 形）
-    function splitL(cd) {
-      const id = cd.region, r = regions[id];
-      const bw = r.maxX - r.minX + 1, bh = r.maxY - r.minY + 1;
-      if (r.n / (bw * bh) > 0.85) return null;
-      const [tl, tr, bl, br] = cornersOf(id);
-      if (!((tr && bl && !tl && !br) || (tl && br && !tr && !bl))) return null;
-      const bx = Math.max(2, Math.round(bw * 0.04)), by = Math.max(2, Math.round(bh * 0.04));
-      // 在一條帶狀範圍裡找區域像素的最左／最右／最上／最下
-      const extent = (x0, y0, x1, y1, pick) => {
-        let best = null;
-        for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
-          if (label[y * w + x] !== id) continue;
-          const v = pick === 'minX' || pick === 'maxX' ? x : y;
-          if (best === null || (pick[1] === 'i' ? v < best : v > best)) best = v;
+        const bw = maxX - minX + 1, bh = maxY - minY + 1;
+        const size = Math.max(bw, bh);
+        // 這一筆在哪個白色區域裡（看正上方、正左方的白色）；記下每個區域裡有幾筆墨色
+        let rid = 0;
+        if (!invert) {
+          const cx = (minX + maxX) >> 1, cy = (minY + maxY) >> 1;
+          rid = (minY > 1 && label[(minY - 2) * w + cx]) || (minX > 1 && label[cy * w + minX - 2]) || 0;
+          if (rid && n >= 3) inkIn.set(rid, (inkIn.get(rid) || 0) + 1);
         }
-        return best;
-      };
-      const top = [r.minY, r.minY + by], bottom = [r.maxY - by, r.maxY];
-      const left = [r.minX, r.minX + bx], right = [r.maxX - bx, r.maxX];
-      let a, b;
-      if (tr) {
-        // 右上一個框、左下一個框
-        a = { minX: extent(r.minX, top[0], r.maxX, top[1], 'minX'), minY: r.minY, maxX: r.maxX, maxY: extent(right[0], r.minY, right[1], r.maxY, 'maxY') };
-        b = { minX: r.minX, minY: extent(left[0], r.minY, left[1], r.maxY, 'minY'), maxX: extent(r.minX, bottom[0], r.maxX, bottom[1], 'maxX'), maxY: r.maxY };
-      } else {
-        // 左上一個框、右下一個框
-        a = { minX: r.minX, minY: r.minY, maxX: extent(r.minX, top[0], r.maxX, top[1], 'maxX'), maxY: extent(left[0], r.minY, left[1], r.maxY, 'maxY') };
-        b = { minX: extent(r.minX, bottom[0], r.maxX, bottom[1], 'minX'), minY: extent(right[0], r.minY, right[1], r.maxY, 'minY'), maxX: r.maxX, maxY: r.maxY };
-      }
-      if ([a, b].some((q) => Object.values(q).some((v) => v === null))) return null;
-      // 拆出來的兩塊都要是完整的方框（四個角都在區域裡），尖角或不規則的對話框不拆
-      if (![a, b].every((q) => cornersOf(id, q).every(Boolean))) return null;
-      // 兩個框都要明顯比整塊小，才是真的 L 形，不是邊緣有點缺角的單一框
-      const ok = (q) => q.maxX - q.minX + 1 < bw * 0.85 && q.maxY - q.minY + 1 < bh * 0.85 && q.maxX - q.minX >= 12 && q.maxY - q.minY >= 12;
-      if (!ok(a) || !ok(b)) return null;
-      return [a, b].map((q) => ({ region: id, ...q, shape: 'rect', split: true }));
-    }
-
-    // 計算區域裡有幾個被它完全包圍的非白色小塊（通常是字），
-    // 以及外輪廓有多曲折：輪廓長度²／面積，再除以同樣長寬的矩形的值，細長的直式框才不會被當成曲折
-    // （方框、橢圓約 1，尖角對話框約 1.4；頭髮、臉這種鋸齒狀的輪廓會到 2 以上）
-    function holesOf(id, r) {
-      const bw = r.maxX - r.minX + 1, bh = r.maxY - r.minY + 1;
-      const seen = new Uint8Array(bw * bh);
-      const stack = [];
-      let opened = 0, hx0 = 0, hy0 = 0, hx1 = 0, hy1 = 0;
-      const open = (x, y) => {
-        const j = y * bw + x;
-        if (seen[j] || label[(r.minY + y) * w + r.minX + x] === id) return;
-        seen[j] = 1;
-        opened++;
-        if (x < hx0) hx0 = x;
-        if (x > hx1) hx1 = x;
-        if (y < hy0) hy0 = y;
-        if (y > hy1) hy1 = y;
-        stack.push(j);
-      };
-      const fill = () => {
-        while (stack.length) {
-          const j = stack.pop(), x = j % bw, y = (j / bw) | 0;
-          if (x > 0) open(x - 1, y);
-          if (x < bw - 1) open(x + 1, y);
-          if (y > 0) open(x, y - 1);
-          if (y < bh - 1) open(x, y + 1);
+        if (n < 2 || size > 48 || size < 2) continue; // 雜點，或大到不像字（線稿、頭髮）
+        if (size > Math.min(bw, bh) * 8) continue; // 又細又長的是線
+        // 外圍一圈（離字 2～3 個像素）大部分要是底色，不能有很多灰色
+        let bg = 0, mid = 0, t = 0;
+        for (let y = minY - 3; y <= maxY + 3; y++) {
+          for (let x = minX - 3; x <= maxX + 3; x++) {
+            if (y >= minY - 1 && y <= maxY + 1 && x >= minX - 1 && x <= maxX + 1) continue;
+            if (x < 0 || y < 0 || x >= w || y >= h) continue;
+            const g = gray[y * w + x];
+            t++;
+            if (isBg(g)) bg++;
+            else if (!isInk(g)) mid++;
+          }
         }
-      };
-      // 先把跟外框相連的非白色部分標掉，剩下的就是洞
-      for (let x = 0; x < bw; x++) { open(x, 0); open(x, bh - 1); }
-      for (let y = 0; y < bh; y++) { open(0, y); open(bw - 1, y); }
-      fill();
-      const outside = opened;
-      // 外輪廓：區域像素旁邊就是外面（或框的邊界）
-      let per = 0;
-      for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) {
-        if (label[(r.minY + y) * w + r.minX + x] !== id) continue;
-        if (x === 0 || y === 0 || x === bw - 1 || y === bh - 1 || seen[y * bw + x - 1] || seen[y * bw + x + 1] || seen[(y - 1) * bw + x] || seen[(y + 1) * bw + x]) per++;
+        // （旁邊緊貼著的別的字也算墨色，不扣分）
+        if (!t || bg < (bg + mid) * 0.8 || bg < t * 0.35) continue;
+        // 字本身的範圍裡，灰色不能太多（網點、陰影）
+        let inMid = 0;
+        for (let y = minY; y <= maxY; y++) for (let x = minX; x <= maxX; x++) {
+          const g = gray[y * w + x];
+          if (comp[y * w + x] !== id && !isInk(g) && !isBg(g)) inMid++;
+        }
+        if (inMid > bw * bh * 0.35) continue;
+        glyphs.push({ minX, minY, maxX, maxY, size, n, invert, rid });
       }
-      // 一個個的洞；太小的（1、2 個像素）通常是網點或雜訊，不是字
-      // 被區域包住的部分（字、陰影）裡有多少黑色、灰色；框外的背景不算
-      let inDark = 0, inMid = 0;
-      for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) {
-        if (seen[y * bw + x] || label[(r.minY + y) * w + r.minX + x] === id) continue;
-        const g = gray[(r.minY + y) * w + r.minX + x];
-        if (g < 128) inDark++; else if (g < 215) inMid++;
-      }
-      // 像字的洞：不能太小（雜點），也不能又細又長或太大（線條、圖案）
-      let holes = 0, textHoles = 0, glyphs = 0, holeArea = 0;
-      for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) {
-        if (seen[y * bw + x] || label[(r.minY + y) * w + r.minX + x] === id) continue;
-        const before = opened;
-        hx0 = hx1 = x; hy0 = hy1 = y;
-        open(x, y);
-        fill();
-        const size = opened - before;
-        holes++;
-        holeArea += size;
-        if (size >= 3) textHoles++;
-        const hw = hx1 - hx0 + 1, hh = hy1 - hy0 + 1;
-        if (size >= 3 && Math.max(hw, hh) <= 24 && Math.max(hw, hh) <= Math.min(hw, hh) * 4) glyphs++;
-      }
-      const rectPer = 2 * (bw + bh);
-      return {
-        holes, textHoles, glyphs, holeRatio: holeArea / Math.max(1, r.n + holeArea),
-        inDark: inDark / Math.max(1, r.n + holeArea), inMid: inMid / Math.max(1, r.n + holeArea),
-        jagged: (per * per * bw * bh) / (Math.max(1, bw * bh - outside) * rectPer * rectPer),
-      };
     }
+    findGlyphs((g) => g < 140, (g) => g >= 215, false); // 白底黑字
+    findGlyphs((g) => g >= 215, (g) => g < 80, true); // 黑底白字
 
-    // 篩出像對話框的區域：大小適中、大部分是白色、中間有字
-    const cands = [];
-    const minArea = w * h * 0.002, maxArea = w * h * 0.3;
-    for (let id = 1; id < regions.length; id++) {
-      const r = regions[id];
-      if (r.bad) continue;
-      const bw = r.maxX - r.minX + 1, bh = r.maxY - r.minY + 1, area = bw * bh;
-      if (area < minArea || area > maxArea || bw < 12 || bh < 12) continue;
-      const fill = r.n / area;
-      if (fill < 0.45) continue;
-      const hs = holesOf(id, r);
-      // 中間的黑色不能太多（大片黑色是頭髮、衣服，不是字）。只看區域本身和被它包住的部分，框外的背景不算
-      if (hs.inDark > 0.45) continue;
-      // 對話框裡是白底黑字，灰色只有字的邊緣一點點；臉、背景這類畫出來的白色區域有大量灰色的陰影和網點
-      if (hs.inMid > 0.1 && hs.inMid > hs.inDark * 1.5) continue;
-      // 字會留下像字的洞（不太小、不細長），而且洞大多是字；
-      // 牆壁、門板、衣服的皺褶這類區域，洞多半是雜點或線條
-      // （半透明的對話框看得到後面的線條，雜點很多，但像字的洞夠多就算）
-      if (hs.glyphs < 2 || (hs.glyphs < 20 && hs.glyphs < hs.holes * 0.6) || hs.holeRatio < 0.022) continue;
-      // 輪廓太曲折的是頭髮、臉或分格背景，不是對話框
-      // （小的方形旁白框除外：貼著框線的字會在輪廓上咬出缺口，但四個角還是完整的；整格分格背景太大，不算）
-      if (hs.jagged > 1.7 && !(shapeOf(id) === 'rect' && area < w * h * 0.05)) continue;
-      cands.push({ region: id });
-    }
-    // 大部分落在另一個較大候選框裡的小區域（對話框旁邊的縫隙）拿掉，避免編號疊在一起
-    const area = (r) => (r.maxX - r.minX + 1) * (r.maxY - r.minY + 1);
-    const kept = cands.filter((a) => {
-      const ra = regions[a.region];
-      return !cands.some((b) => {
-        if (b === a) return false;
-        const rb = regions[b.region];
-        if (area(rb) <= area(ra)) return false;
-        const ox = Math.max(0, Math.min(ra.maxX, rb.maxX) - Math.max(ra.minX, rb.minX) + 1);
-        const oy = Math.max(0, Math.min(ra.maxY, rb.maxY) - Math.max(ra.minY, rb.minY) + 1);
-        return ox * oy >= area(ra) * 0.7;
-      });
+    // ---------- 把排在一起的字組成一塊 ----------
+    const parent = glyphs.map((_, i) => i);
+    const find = (i) => { while (parent[i] !== i) i = parent[i] = parent[parent[i]]; return i; };
+    const CELL = 32;
+    const grid = new Map();
+    glyphs.forEach((g, i) => {
+      for (let cy = Math.floor(g.minY / CELL); cy <= Math.floor(g.maxY / CELL); cy++) {
+        for (let cx = Math.floor(g.minX / CELL); cx <= Math.floor(g.maxX / CELL); cx++) {
+          const key = cy * 1000 + cx;
+          if (!grid.has(key)) grid.set(key, []);
+          grid.get(key).push(i);
+        }
+      }
     });
-    cands.length = 0;
-    cands.push(...kept);
-    // 每個候選框記下自己的範圍（下面合併、拆開時會改）
-    for (const cd of cands) {
-      const r = regions[cd.region];
-      Object.assign(cd, { minX: r.minX, minY: r.minY, maxX: r.maxX, maxY: r.maxY });
+    glyphs.forEach((a, i) => {
+      const reach = Math.min(14, Math.max(4, a.size * 0.8));
+      for (let cy = Math.floor((a.minY - reach) / CELL); cy <= Math.floor((a.maxY + reach) / CELL); cy++) {
+        for (let cx = Math.floor((a.minX - reach) / CELL); cx <= Math.floor((a.maxX + reach) / CELL); cx++) {
+          for (const j of grid.get(cy * 1000 + cx) || []) {
+            if (j <= i) continue;
+            const b = glyphs[j];
+            if (a.invert !== b.invert) continue;
+            const T = Math.min(14, Math.max(4, Math.max(a.size, b.size) * 0.8));
+            const gx = Math.max(a.minX - b.maxX, b.minX - a.maxX);
+            const gy = Math.max(a.minY - b.maxY, b.minY - a.maxY);
+            if (gx <= T && gy <= T) parent[find(i)] = find(j);
+          }
+        }
+      }
+    });
+    const groups = new Map();
+    glyphs.forEach((g, i) => {
+      const r = find(i);
+      if (!groups.has(r)) groups.set(r, []);
+      groups.get(r).push(g);
+    });
+
+    // 這塊字在哪個白色區域裡（對話框）：看字周圍的白色像素屬於哪一塊
+    function regionAround(b) {
+      const votes = new Map();
+      const vote = (x, y) => {
+        if (x < 0 || y < 0 || x >= w || y >= h) return;
+        const id = label[y * w + x];
+        if (id) votes.set(id, (votes.get(id) || 0) + 1);
+      };
+      for (let x = b.minX - 3; x <= b.maxX + 3; x++) { vote(x, b.minY - 3); vote(x, b.maxY + 3); }
+      for (let y = b.minY - 3; y <= b.maxY + 3; y++) { vote(b.minX - 3, y); vote(b.maxX + 3, y); }
+      let best = 0, bv = 0;
+      for (const [id, v] of votes) if (v > bv) { best = id; bv = v; }
+      return best;
     }
-    // 對話框跨過分格線時，修補的分格線會把它切開，線的另一邊剩下一小條：併回旁邊的大框
-    for (const a of [...cands]) {
-      const aw = a.maxX - a.minX + 1, ah = a.maxY - a.minY + 1;
-      const big = cands.find((b) => {
-        if (b === a || area(b) < area(a) * 3) return false;
-        const ox = Math.min(a.maxX, b.maxX) - Math.max(a.minX, b.minX) + 1;
-        const oy = Math.min(a.maxY, b.maxY) - Math.max(a.minY, b.minY) + 1;
-        const gapY = Math.max(a.minY - b.maxY, b.minY - a.maxY);
-        const gapX = Math.max(a.minX - b.maxX, b.minX - a.maxX);
-        return (ox >= aw * 0.8 && gapY <= 4 && ah < (b.maxY - b.minY + 1) * 0.25) ||
-          (oy >= ah * 0.8 && gapX <= 4 && aw < (b.maxX - b.minX + 1) * 0.25);
-      });
-      if (!big) continue;
-      big.minX = Math.min(big.minX, a.minX);
-      big.minY = Math.min(big.minY, a.minY);
-      big.maxX = Math.max(big.maxX, a.maxX);
-      big.maxY = Math.max(big.maxY, a.maxY);
-      cands.splice(cands.indexOf(a), 1);
+
+    // 每一群字的範圍、大小、像不像字
+    const bboxArea = (r) => (r.maxX - r.minX + 1) * (r.maxY - r.minY + 1);
+    // 對話框：不太大、內部幾乎都是白色（整格分格的白色背景比較大，裡面也有很多圖）
+    const balloon = (id) => id && !regions[id].bad && bboxArea(regions[id]) < w * h * 0.08 && regions[id].n > bboxArea(regions[id]) * 0.55;
+    function measure(b) {
+      const sizes = b.list.map((g) => g.size).sort((p, q) => p - q);
+      b.char = sizes[Math.floor(sizes.length * 0.9)]; // 大約一個字的大小
+      b.count = b.list.length;
+      b.ink = b.list.reduce((t, g) => t + g.n, 0);
+      let mid = 0, bg = 0, t = 0;
+      for (let y = b.minY; y <= b.maxY; y++) for (let x = b.minX; x <= b.maxX; x++) {
+        const g = gray[y * w + x];
+        t++;
+        if (b.invert ? g < 80 : g >= 215) bg++;
+        else if (b.invert ? g < 215 : g >= 140) mid++;
+      }
+      b.dens = b.ink / t;
+      b.mid = mid / t;
+      b.bgr = bg / t;
     }
-    // L 形的區域拆成兩個框
-    for (let k = cands.length - 1; k >= 0; k--) {
-      const parts = splitL(cands[k]);
-      if (parts) cands.splice(k, 1, ...parts);
+    let blocks = [];
+    for (const list of groups.values()) {
+      const b = { minX: w, minY: h, maxX: 0, maxY: 0, list, invert: list[0].invert };
+      for (const g of list) {
+        b.minX = Math.min(b.minX, g.minX); b.minY = Math.min(b.minY, g.minY);
+        b.maxX = Math.max(b.maxX, g.maxX); b.maxY = Math.max(b.maxY, g.maxY);
+      }
+      // 字在哪個對話框裡（只算對話框大小的白色區域；頁面背景、大片白色衣服不算）
+      const id = b.invert ? 0 : regionAround(b);
+      b.region = balloon(id) ? id : 0;
+      measure(b);
+      blocks.push(b);
     }
+    // 對話框裡的墨色大部分都是字；衣服、牆壁這類白色區域裡，墨色大多是線條
+    const glyphIn = new Map();
+    for (const g of glyphs) if (g.rid) glyphIn.set(g.rid, (glyphIn.get(g.rid) || 0) + 1);
+    const textRatio = (id) => (glyphIn.get(id) || 0) / Math.max(1, inkIn.get(id) || 0);
+    // 一顆一顆的字排成一行：字的大小正常、墨色比例像字（太稀是零散的線條，太密是黑色色塊）、底色乾淨。
+    // 在對話框裡的條件寬一點；飄在背景上的要更像字（字夠多、排得夠密）
+    const raw = blocks;
+    blocks = blocks.filter((b) => {
+      if (b.char < 8 || b.char > 40 || b.dens > 0.4 || b.bgr < 0.55) return false;
+      // （只有幾筆的要寫得夠密，眼睛、衣服上的小線條比較稀）
+      if (b.region && textRatio(b.region) >= 0.5) return b.count >= 3 && b.dens >= (b.count < 6 ? 0.13 : 0.07) && b.mid <= 0.15;
+      return b.count >= 6 && b.dens >= 0.08 && b.mid <= 0.13;
+    });
+    // 同一個對話框裡的、或緊鄰的幾行字合成一塊
+    for (let changed = true; changed;) {
+      changed = false;
+      for (let i = 0; i < blocks.length && !changed; i++) {
+        for (let j = i + 1; j < blocks.length && !changed; j++) {
+          const a = blocks[i], b = blocks[j];
+          if (a.invert !== b.invert) continue;
+          // 分別在兩個對話框裡的，就算靠得很近也不合併
+          if (a.region && b.region && a.region !== b.region) continue;
+          const T = Math.max(a.char, b.char);
+          const gx = Math.max(a.minX - b.maxX, b.minX - a.maxX);
+          const gy = Math.max(a.minY - b.maxY, b.minY - a.maxY);
+          const oy = Math.min(a.maxY, b.maxY) - Math.max(a.minY, b.minY);
+          // 直書的相鄰兩行（中間可能夾著振假名）：上下大半重疊，左右隔不到一個半字
+          const near = (gx <= T && gy <= T) || (gx <= T * 1.6 && oy > Math.min(a.maxY - a.minY, b.maxY - b.minY) * 0.5);
+          if (!near && !(a.region && a.region === b.region)) continue;
+          a.minX = Math.min(a.minX, b.minX); a.minY = Math.min(a.minY, b.minY);
+          a.maxX = Math.max(a.maxX, b.maxX); a.maxY = Math.max(a.maxY, b.maxY);
+          a.list = a.list.concat(b.list);
+          a.region = a.region || b.region;
+          measure(a);
+          blocks.splice(j, 1);
+          changed = true;
+        }
+      }
+    }
+    // 同一個對話框裡沒被選上的零星筆畫（短的一行、小字）也算進去，紅框才會框住整段字
+    for (const r of raw) {
+      if (blocks.includes(r) || !r.region || textRatio(r.region) < 0.5) continue;
+      if (r.char > 40 || r.dens < 0.05 || r.mid > 0.15 || r.bgr < 0.55) continue;
+      const m = blocks.find((b) => b.region === r.region);
+      if (!m) continue;
+      m.minX = Math.min(m.minX, r.minX); m.minY = Math.min(m.minY, r.minY);
+      m.maxX = Math.max(m.maxX, r.maxX); m.maxY = Math.max(m.maxY, r.maxY);
+    }
+    const cands = blocks;
     // 照日漫閱讀順序編號（大致由上到下、由右到左），最多 60 個
     cands.sort((ra, rb) => {
       const rowA = Math.round(ra.minY / (h / 12)), rowB = Math.round(rb.minY / (h / 12));
       return rowA - rowB || rb.maxX - ra.maxX;
     });
     cands.splice(60);
+    for (const cd of cands) cd.outer = { minX: cd.minX, minY: cd.minY, maxX: cd.maxX, maxY: cd.maxY };
 
-    // 區域換成 0-1000 的框；往內縮一點才不會蓋到外框
+    // 譯文放的位置：在對話框裡就用對話框內側的空間，不在就把文字範圍稍微放大
     function regionBox(cd) {
       let { minX, minY, maxX, maxY } = cd;
-      const shape = cd.shape || shapeOf(cd.region);
-      // 方形旁白框：貼著外框的那一行字會把一小條白色切出去，往外延伸到外框線為止
-      // （拆開的 L 形框不往外延伸，不然會延伸進另一個框）
-      if (shape === 'rect' && !cd.split) {
-        const strip = (x0, y0, x1, y1) => {
-          let wt = 0, dk = 0, t = 0;
-          for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
-            const g = gray[y * w + x];
-            t++;
-            if (g >= 215) wt++; else if (g < DARK) dk++;
-          }
-          return t && dk < t * 0.6 && wt >= t * 0.2 && wt + dk >= t * 0.6; // 白底黑字，不是外框線或灰色的圖
-        };
-        // 框線：一整條幾乎都是深色的直線或橫線（細的框線縮小後會變灰，所以門檻比較寬）
-        const isBorder = (x0, y0, x1, y1) => {
-          let dk = 0, t = 0;
-          for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) { t++; if (gray[y * w + x] < 170) dk++; }
-          return t && dk >= t * 0.8;
-        };
-        // 字貼著框線（或背景的直線被補進框裡）時，框會被切掉一大塊：一個框寬以內找得到框線，就直接延伸到框線
-        const toBorder = (from, step, limit, at) => {
-          for (let k = 1; k <= limit; k++) {
-            const v = from + step * k;
-            if (v < 0 || v >= (at === 'x' ? w : h)) return from;
-            if (at === 'x' ? isBorder(v, minY, v, maxY) : isBorder(minX, v, maxX, v)) return v - step;
-          }
-          return from;
-        };
-        const fx = maxX - minX + 1, fy = maxY - minY + 1;
-        minX = toBorder(minX, -1, fx, 'x');
-        maxX = toBorder(maxX, 1, fx, 'x');
-        minY = toBorder(minY, -1, fy, 'y');
-        maxY = toBorder(maxY, 1, fy, 'y');
-        const mx = Math.ceil((maxX - minX) * 0.15), my = Math.ceil((maxY - minY) * 0.15);
-        for (let k = 0; k < mx && minX > 0 && strip(minX - 1, minY, minX - 1, maxY); k++) minX--;
-        for (let k = 0; k < mx && maxX < w - 1 && strip(maxX + 1, minY, maxX + 1, maxY); k++) maxX++;
-        for (let k = 0; k < my && minY > 0 && strip(minX, minY - 1, maxX, minY - 1); k++) minY--;
-        for (let k = 0; k < my && maxY < h - 1 && strip(minX, maxY + 1, maxX, maxY + 1); k++) maxY++;
+      const pad = Math.max(2, Math.round(cd.char * 0.4));
+      minX -= pad; minY -= pad; maxX += pad; maxY += pad;
+      if (cd.region) {
+        const r = regions[cd.region];
+        const ix = (r.maxX - r.minX) * 0.1, iy = (r.maxY - r.minY) * 0.1;
+        minX = Math.min(minX, r.minX + ix); maxX = Math.max(maxX, r.maxX - ix);
+        minY = Math.min(minY, r.minY + iy); maxY = Math.max(maxY, r.maxY - iy);
       }
-      const ry0 = (minY / (h - 1)) * 1000, ry1 = (maxY / (h - 1)) * 1000;
-      const rx0 = (minX / (w - 1)) * 1000, rx1 = (maxX / (w - 1)) * 1000;
-      const k = shape === 'rect' ? 0.015 : 0.02;
-      const ix = (rx1 - rx0) * k, iy = (ry1 - ry0) * k;
-      return { box: [ry0 + iy, rx0 + ix, ry1 - iy, rx1 - ix], shape, outer: { minX, minY, maxX, maxY } };
+      minX = Math.max(0, minX); minY = Math.max(0, minY);
+      maxX = Math.min(w - 1, maxX); maxY = Math.min(h - 1, maxY);
+      return {
+        box: [(minY / (h - 1)) * 1000, (minX / (w - 1)) * 1000, (maxY / (h - 1)) * 1000, (maxX / (w - 1)) * 1000],
+        shape: 'rect',
+        outer: cd.outer,
+      };
     }
 
-    // 沒有編號的文字：用 AI 給的框找附近的對話框（條件比較嚴格，避免對錯）
+    // 沒有編號的文字：找跟 AI 給的框重疊最多的文字範圍
     function snapText(b) {
       const [y0, x0, y1, x1] = normBox(b);
       const bx0 = (x0 / 1000) * (w - 1), bx1 = (x1 / 1000) * (w - 1);
       const by0 = (y0 / 1000) * (h - 1), by1 = (y1 / 1000) * (h - 1);
-      const boxArea = Math.max(1, (bx1 - bx0) * (by1 - by0));
-      const votes = new Map();
-      for (let gy = 1; gy <= 7; gy++) {
-        for (let gx = 1; gx <= 7; gx++) {
-          const x = Math.round(bx0 + ((bx1 - bx0) * gx) / 8);
-          const y = Math.round(by0 + ((by1 - by0) * gy) / 8);
-          const id = label[y * w + x];
-          if (id) votes.set(id, (votes.get(id) || 0) + 1);
-        }
+      let best = null, bestO = 0;
+      for (const cd of cands) {
+        const ox = Math.max(0, Math.min(bx1, cd.maxX) - Math.max(bx0, cd.minX));
+        const oy = Math.max(0, Math.min(by1, cd.maxY) - Math.max(by0, cd.minY));
+        const o = (ox * oy) / Math.max(1, (cd.maxX - cd.minX) * (cd.maxY - cd.minY));
+        if (o > bestO) { best = cd; bestO = o; }
       }
-      const cx = (bx0 + bx1) / 2, cy = (by0 + by1) / 2;
-      let best = 0, bestV = 0;
-      for (const [id, v] of votes) {
-        const r = regions[id];
-        if (r.bad) continue;
-        const rArea = (r.maxX - r.minX + 1) * (r.maxY - r.minY + 1);
-        if (rArea < boxArea * 0.15 || rArea > boxArea * 6) continue;
-        if (cx < r.minX || cx > r.maxX || cy < r.minY || cy > r.maxY) continue;
-        const ox = Math.max(0, Math.min(bx1, r.maxX) - Math.max(bx0, r.minX));
-        const oy = Math.max(0, Math.min(by1, r.maxY) - Math.max(by0, r.minY));
-        if (ox * oy < boxArea * 0.5) continue;
-        if (v > bestV) { best = id; bestV = v; }
-      }
-      return best;
+      return bestO >= 0.4 ? best : null;
     }
 
-    // 每個候選框延伸到外框線之後的完整範圍（畫給 AI 看的紅框用這個）
-    for (const cd of cands) cd.outer = regionBox(cd).outer;
-
-    // 找到的區域對應到哪個候選框；一個區域拆成兩個框時，選跟 AI 給的框重疊最多的
-    const extra = new Map();
-    function candFor(id, b) {
-      let list = cands.filter((cd) => cd.region === id);
-      // 不是候選框的區域，如果整塊落在某個候選框延伸後的範圍裡（例如被切出去的一行字），就算那個框的
-      if (!list.length) {
-        const r = regions[id];
-        list = cands.filter((cd) => r.minX >= cd.outer.minX - 1 && r.maxX <= cd.outer.maxX + 1 && r.minY >= cd.outer.minY - 1 && r.maxY <= cd.outer.maxY + 1);
-      }
-      if (!list.length) {
-        if (!extra.has(id)) {
-          const r = regions[id];
-          extra.set(id, { region: id, minX: r.minX, minY: r.minY, maxX: r.maxX, maxY: r.maxY });
-        }
-        return extra.get(id);
-      }
-      const [y0, x0, y1, x1] = normBox(b);
-      const bx0 = (x0 / 1000) * (w - 1), bx1 = (x1 / 1000) * (w - 1);
-      const by0 = (y0 / 1000) * (h - 1), by1 = (y1 / 1000) * (h - 1);
-      const overlap = (cd) => Math.max(0, Math.min(bx1, cd.maxX) - Math.max(bx0, cd.minX)) * Math.max(0, Math.min(by1, cd.maxY) - Math.max(by0, cd.minY));
-      return list.reduce((p, q) => (overlap(q) > overlap(p) ? q : p));
-    }
-
-    return { cands, w, h, regionBox, snapText, candFor };
+    return { cands, w, h, regionBox, snapText };
   }
 
-  // 在要送給 AI 的圖上畫出候選對話框的紅框和編號
+  // 在要送給 AI 的圖上畫出文字範圍的紅框和編號
   function markedBase64(canvas, A) {
     const c = document.createElement('canvas');
     c.width = canvas.width;
@@ -773,8 +716,7 @@
       const id = Number(it.id) || 0;
       let region = A && id > 0 && A.cands[id - 1] ? A.cands[id - 1] : null;
       if (!region && A && validBox(it.box_2d)) {
-        const rid = A.snapText(it.box_2d);
-        if (rid) region = A.candFor(rid, it.box_2d);
+        region = A.snapText(it.box_2d);
       }
       if (!region) {
         if (validBox(it.box_2d)) out.push({ ...it, box_2d: normBox(it.box_2d) });
@@ -1075,7 +1017,7 @@
   }
 
   // ---------- 「框」按鈕：只在本機偵測，框出可能是文字的範圍（不呼叫 AI） ----------
-  // 紅框（方形旁白框是實線）：偵測到的區域和送給 AI 的編號；橘框：從 L 形拆開的框
+  // 紅框：找到的文字範圍和送給 AI 的編號
   // 藍色虛線：譯文實際會放的範圍
   async function showBoxes(el) {
     const st = { layer: makeLayer(), src: srcOf(el), shown: true, lastW: 0, lastH: 0 };
@@ -1087,7 +1029,7 @@
       const pct = (v, total) => (v / total) * 100 + '%';
       A.cands.forEach((cd, k) => {
         const b = document.createElement('div');
-        b.className = 'mt-box' + (cd.split ? ' mt-split' : '');
+        b.className = 'mt-box';
         const o = cd.outer || cd;
         Object.assign(b.style, {
           left: pct(o.minX, A.w), top: pct(o.minY, A.h),
@@ -1126,7 +1068,7 @@
       try { total += await showBoxes(el); } catch (e) { toast(e.message || String(e), 6000); }
     }
     if (!boxViews.size) boxBtn.classList.remove('mt-on');
-    else toast(`找到 ${total} 個可能的文字範圍\n紅框＝偵測範圍，藍虛線＝譯文位置`, 3000);
+    else toast(`找到 ${total} 個可能的文字範圍\n紅框＝找到的文字，藍虛線＝譯文位置`, 3000);
   }
 
   function visiblePages() {
