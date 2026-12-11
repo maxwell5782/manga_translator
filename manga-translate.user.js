@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         漫畫 AI 翻譯（Gemini）
 // @namespace    manga-ai-translate
-// @version      3.0.0
+// @version      3.0.1
 // @description  把漫畫圖片裡的日文翻成繁體中文，直接蓋在對話框上；也能把整話的圖依漫畫名稱存到電腦
 // @match        *://*/*
 // @updateURL    https://raw.githubusercontent.com/maxwell5782/manga_translator/main/manga-translate.user.js
@@ -221,14 +221,17 @@ function mtShowError(msg) {
   }
 
   // ---------- 呼叫 Gemini ----------
-  function buildPrompt() {
+  // size：送出的圖有多大（像素）。Claude 用像素座標比 0-1000 準很多
+  function buildPrompt(size) {
     const ctx = history.slice(-3).join('\n---\n');
     // 「交給翻譯 AI」找字：圖上沒有紅框，位置全由 AI 回報
     const marks = cfg.detector === 'llm'
       ? [
         'For each piece of text return, in this order:',
         '- id: always 0.',
-        '- box_2d: [ymin, xmin, ymax, xmax] normalized to 0-1000 (0 is the top or left edge of the image, 1000 the bottom or right edge), tightly covering every character of that piece of text, including all columns of vertical text. Be precise: the translation is drawn over exactly this box and must hide the original text.',
+        size
+          ? `- box_2d: [ymin, xmin, ymax, xmax] in pixels of this image, which is ${size.w} px wide and ${size.h} px tall (origin at the top left), tightly covering every character of that piece of text, including all columns of vertical text. Be precise: the translation is drawn over exactly this box and must hide the original text.`
+          : '- box_2d: [ymin, xmin, ymax, xmax] normalized to 0-1000 (0 is the top or left edge of the image, 1000 the bottom or right edge), tightly covering every character of that piece of text, including all columns of vertical text. Be precise: the translation is drawn over exactly this box and must hide the original text.',
       ]
       : [
         'Areas of text that were detected automatically are outlined in red, with a red number label at their top-left corner. The red marks are not part of the manga: ignore them when reading.',
@@ -470,13 +473,21 @@ function mtShowError(msg) {
       });
     });
   }
-  async function claudeWithRetry(b64, onRetry) {
+  async function claudeWithRetry(b64, onRetry, size) {
     for (let attempt = 0; ; attempt++) {
       try {
         const { data, usd } = await callClaude([
           { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: b64 } },
-          { type: 'text', text: buildPrompt() },
+          { type: 'text', text: buildPrompt(size) },
         ], CLAUDE_PAGE_SCHEMA);
+        // 像素座標換回 0-1000
+        if (size) {
+          for (const b of data.items || []) {
+            if (!Array.isArray(b.box_2d) || b.box_2d.length !== 4) continue;
+            const [y0, x0, y1, x1] = b.box_2d.map(Number);
+            b.box_2d = [(y0 / size.h) * 1000, (x0 / size.w) * 1000, (y1 / size.h) * 1000, (x1 / size.w) * 1000];
+          }
+        }
         const items = (data.items || []).filter((b) => b && b.text && (Number(b.id) > 0 || validBox(b.box_2d)));
         return { items, model: cfg.claudeModel, usd };
       } catch (e) {
@@ -1052,16 +1063,20 @@ function mtShowError(msg) {
     try {
       const { canvas } = await imageBase64(el);
       // 「交給翻譯 AI」：不在本機找字，送沒有紅框的圖，譯文照 AI 回報的位置放
-      const A = cfg.detector === 'llm' ? null : await findText(canvas, (msg) => setStatus(st.layer, msg));
+      // 但還是在本機找一次對話框，AI 回報的框若落在某個對話框上，就把譯文對齊到那個對話框
+      const llm = cfg.detector === 'llm';
+      const A = await findText(canvas, (msg) => setStatus(st.layer, msg));
       setStatus(st.layer, '翻譯中…');
-      const b64 = markedBase64(canvas, A);
+      const b64 = markedBase64(canvas, llm ? null : A);
+      const size = llm ? { w: canvas.width, h: canvas.height } : null;
       const spent0 = claudeSpend.usd;
       const onRetry = (msg) => setStatus(st.layer, msg);
-      let { items, model } = cfg.provider === 'claude' ? await claudeWithRetry(b64, onRetry) : await geminiWithRetry(b64, onRetry);
+      let { items, model } = cfg.provider === 'claude' ? await claudeWithRetry(b64, onRetry, size) : await geminiWithRetry(b64, onRetry);
       if (items.some((i) => KANA.test(i.text))) {
         setStatus(st.layer, '補翻漏掉的日文…');
         await fixKana(items, model);
       }
+      if (llm) for (const i of items) i.id = 0; // 圖上沒有編號，不能照編號對
       items = placeItems(items, A);
       setStatus(st.layer, null);
       // Claude：顯示這頁和這個分頁累計大約花了多少錢
