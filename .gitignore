@@ -1,2 +1,7 @@
 tools/model/
 *.onnx
+*.gguf
+tools/.venv/
+tools/llama.cpp/
+__pycache__/
+tools/claude_key.json

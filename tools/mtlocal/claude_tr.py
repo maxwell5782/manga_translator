@@ -1,0 +1,271 @@
+"""第 3 步 翻譯（Claude 版）：整頁圖連同紅框編號送給 Claude，它認字和翻譯一起做，回傳「幾號框 → 日文 → 繁中」。
+
+跟網頁腳本送 Gemini 的做法一樣（tools/translate_folder.py 用的是本地找字的框）。
+金鑰：環境變數 ANTHROPIC_API_KEY，沒有的話讀 tools/claude_key.json，再沒有就跳視窗問（存進那個檔案，不進 git）。
+"""
+import base64
+import json
+import os
+import time
+
+import cv2
+import numpy as np
+
+from . import TOOLS
+
+KEY_FILE = TOOLS / 'claude_key.json'
+DEFAULT_MODEL = 'claude-opus-5-5'
+EFFORT = 'medium'
+MAX_SIDE = 1568            # Claude 看圖的建議最長邊；再大也會被縮小，只是多花錢
+FALLBACK_BETA = 'server-side-fallback-2026-07-01'
+# 每百萬 token 的美金價格（輸入, 輸出），用來估算花費
+PRICES = {
+    'claude-opus-5-5': (4.0, 20.0),
+    'claude-sonnet-5-5': (2.0, 10.0),
+    'claude-haiku-5-5': (0.10, 0.50),
+    'claude-fable-5-2': (8.0, 40.0),
+}
+KANA = set(chr(c) for c in list(range(0x3041, 0x3097)) + list(range(0x30a1, 0x30fb)))
+
+ITEM = {
+    'type': 'object',
+    'properties': {
+        'id': {'type': 'integer'},
+        'box_2d': {'type': 'array', 'items': {'type': 'integer'}},
+        'original': {'type': 'string'},
+        'text': {'type': 'string'},
+    },
+    'required': ['id', 'box_2d', 'original', 'text'],
+    'additionalProperties': False,
+}
+PAGE_SCHEMA = {
+    'type': 'object',
+    'properties': {'items': {'type': 'array', 'items': ITEM}},
+    'required': ['items'],
+    'additionalProperties': False,
+}
+LINES_SCHEMA = {
+    'type': 'object',
+    'properties': {'lines': {'type': 'array', 'items': {'type': 'string'}}},
+    'required': ['lines'],
+    'additionalProperties': False,
+}
+
+
+def load_settings():
+    try:
+        return json.loads(KEY_FILE.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return {}
+
+
+def get_key():
+    if os.environ.get('ANTHROPIC_API_KEY'):
+        return os.environ['ANTHROPIC_API_KEY']
+    s = load_settings()
+    if s.get('apiKey'):
+        return s['apiKey']
+    import tkinter as tk
+    from tkinter import simpledialog
+    root = tk.Tk()
+    root.withdraw()
+    root.attributes('-topmost', True)
+    k = simpledialog.askstring('Claude API 金鑰', '請貼上 Claude API 金鑰\n（到 platform.claude.com/keys/api-keys 建立）', show='*', parent=root)
+    root.destroy()
+    k = (k or '').strip()
+    if k:
+        s['apiKey'] = k
+        KEY_FILE.write_text(json.dumps(s, ensure_ascii=False, indent=2), encoding='utf-8')
+    return k
+
+
+def marked_jpeg(img, boxes):
+    """在圖上畫紅框和編號（跟網頁腳本的 markedBase64 一樣），縮到最長邊 1568，回傳 base64 JPEG。"""
+    h, w = img.shape[:2]
+    s = min(1.0, MAX_SIDE / max(w, h))
+    c = cv2.resize(img, (round(w * s), round(h * s)), interpolation=cv2.INTER_AREA) if s < 1 else img.copy()
+    H, W = c.shape[:2]
+    fs = max(14, round(max(W, H) * 0.016))
+    lw = max(2, round(fs / 7))
+    for k, (x, y, bw, bh) in enumerate(boxes):
+        x0, y0, x1, y1 = x * s, y * s, (x + bw) * s, (y + bh) * s
+        cv2.rectangle(c, (int(x0), int(y0)), (int(x1), int(y1)), (0, 0, 230), lw)
+        num = str(k + 1)
+        lbw, lbh = fs * (0.75 + 0.6 * len(num)), fs * 1.25
+        lx = max(0, min(x0 - lbw * 0.35, W - lbw))
+        ly = max(0, min(y0 - lbh * 0.35, H - lbh))
+        cv2.rectangle(c, (int(lx), int(ly)), (int(lx + lbw), int(ly + lbh)), (0, 0, 220), -1)
+        scale = fs / 30
+        (tw, th), _ = cv2.getTextSize(num, cv2.FONT_HERSHEY_SIMPLEX, scale, 2)
+        cv2.putText(c, num, (int(lx + (lbw - tw) / 2), int(ly + (lbh + th) / 2)), cv2.FONT_HERSHEY_SIMPLEX, scale, (255, 255, 255), 2)
+    ok, buf = cv2.imencode('.jpg', c, [cv2.IMWRITE_JPEG_QUALITY, 85])
+    return base64.standard_b64encode(buf.tobytes()).decode('ascii')
+
+
+def build_prompt(title, history, glossary):
+    ctx = '\n---\n'.join(history[-3:])
+    lines = [
+        'You are translating one page of a Japanese manga into Traditional Chinese as used in Taiwan (繁體中文、台灣用語).',
+        'Find every piece of text a reader needs: speech bubbles, thought bubbles, narration boxes, signs, and handwritten lines.',
+        'Ignore furigana (the small ruby text beside kanji), page numbers, and staff credits.',
+        'Areas of text that were detected automatically are outlined in red, with a red number label at their top-left corner. '
+        'The red marks are not part of the manga: ignore them when reading.',
+        'For each piece of text return, in this order:',
+        '- id: the number of the red outline around this text, or 0 if the text has no numbered outline. Read the number carefully.',
+        '- box_2d: only when id is 0, [ymin, xmin, ymax, xmax] normalized to 0-1000 covering all of that text; when id is not 0, use [0, 0, 0, 0].',
+        '- original: the Japanese text exactly as written (without furigana).',
+        "- text: a natural, fluent translation that keeps each character's tone and is about as long as the original. Do not add explanations.",
+        'One item per balloon or box: never split one balloon into several items, and never merge two balloons into one item. '
+        'Two different items must never use the same id.',
+        'Text written outside any balloon (inner monologue floating on the background, side notes) is its own separate item: '
+        'never combine it with a nearby balloon, even when the same character says both.',
+        'The translation must be entirely Traditional Chinese with no Japanese kana at all (e.g. translate えっ as 咦, あら as 哎呀).',
+        'Only translate sound effects if they are large and important to the story; keep those very short.',
+        'List the items in Japanese reading order (right to left, top to bottom).',
+        f'Series / chapter (from the folder names): {title}',
+    ]
+    if glossary:
+        lines.append('Always translate these names and terms this way (Japanese->Chinese #note):\n' + '\n'.join(glossary))
+    if ctx:
+        lines.append(f'Translations of the previous pages, for context and consistent names:\n{ctx}')
+    return '\n'.join(lines)
+
+
+class ClaudeTranslator:
+    def __init__(self, title, glossary=(), log=print):
+        import anthropic
+        key = get_key()
+        if not key:
+            raise RuntimeError('沒有 Claude API 金鑰')
+        self.anthropic = anthropic
+        self.client = anthropic.Anthropic(api_key=key)
+        self.model = load_settings().get('model') or DEFAULT_MODEL
+        self.title = title
+        self.glossary = list(glossary)
+        self.history = []
+        self.log = log
+        self.spent = 0.0
+
+    # ---- 花費 ----
+    def cost(self, usage, batch=False):
+        pin, pout = PRICES.get(self.model, PRICES[DEFAULT_MODEL])
+        cache_w = getattr(usage, 'cache_creation_input_tokens', 0) or 0
+        cache_r = getattr(usage, 'cache_read_input_tokens', 0) or 0
+        usd = (usage.input_tokens * pin + cache_w * pin * 1.25 + cache_r * pin * 0.1 + usage.output_tokens * pout) / 1e6
+        return usd * (0.5 if batch else 1.0)
+
+    # ---- 一次請求的內容 ----
+    def params(self, b64, with_history=True):
+        prompt = build_prompt(self.title, self.history if with_history else [], self.glossary)
+        return dict(
+            model=self.model,
+            max_tokens=16000,
+            output_config={'effort': EFFORT, 'format': {'type': 'json_schema', 'schema': PAGE_SCHEMA}},
+            messages=[{'role': 'user', 'content': [
+                {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/jpeg', 'data': b64}},
+                {'type': 'text', 'text': prompt},
+            ]}],
+        )
+
+    @staticmethod
+    def parse(msg):
+        if msg.stop_reason == 'refusal':
+            raise RuntimeError('Claude 拒絕翻譯這一頁')
+        if msg.stop_reason == 'max_tokens':
+            raise RuntimeError('回答太長被截斷')
+        text = next((b.text for b in msg.content if b.type == 'text'), '')
+        return json.loads(text)['items']
+
+    def _create(self, **kw):
+        # 遇到安全拒答時，伺服器自動換別的模型重跑（只有即時呼叫能用，批次不行）
+        return self.client.beta.messages.create(betas=[FALLBACK_BETA], fallbacks='default', **kw)
+
+    def fix_kana(self, items):
+        """譯文裡還有假名的，用純文字再翻一次。"""
+        bad = [i for i in items if any(ch in KANA for ch in i['text'])]
+        if not bad:
+            return 0.0
+        prompt = '\n'.join([
+            'Translate each of these Japanese manga lines into natural Traditional Chinese as used in Taiwan (繁體中文、台灣用語).',
+            "Keep the speaker's tone and keep each about as long as the original.",
+            'The output must not contain any Japanese kana. Interjections become Chinese ones (えっ→咦、あら→哎呀、しっかり→振作點).',
+            'Return the lines in the same order and the same count as the input.',
+            json.dumps([i['original'] or i['text'] for i in bad], ensure_ascii=False),
+        ])
+        msg = self._create(model=self.model, max_tokens=4000,
+                           output_config={'effort': 'low', 'format': {'type': 'json_schema', 'schema': LINES_SCHEMA}},
+                           messages=[{'role': 'user', 'content': prompt}])
+        try:
+            out = json.loads(next(b.text for b in msg.content if b.type == 'text'))['lines']
+            for it, t in zip(bad, out):
+                if t.strip() and not any(ch in KANA for ch in t):
+                    it['text'] = t.strip()
+        except (StopIteration, ValueError, KeyError):
+            pass
+        return self.cost(msg.usage)
+
+    def translate_page(self, img, boxes):
+        """即時翻一頁。回傳 (items, 美金)。"""
+        msg = self._create(**self.params(marked_jpeg(img, boxes)))
+        items = self.parse(msg)
+        usd = self.cost(msg.usage) + self.fix_kana(items)
+        self.spent += usd
+        self.history.append(' / '.join(i['text'] for i in items))
+        return items, usd
+
+    def translate_batch(self, pages, poll=30):
+        """批次翻多頁（半價，但各頁同時翻，沒有前幾頁的上下文）。pages：[(custom_id, img, boxes)]。回傳 {custom_id: (items, 美金) 或 Exception}。"""
+        from anthropic.types.message_create_params import MessageCreateParamsNonStreaming
+        from anthropic.types.messages.batch_create_params import Request
+        reqs = [Request(custom_id=cid, params=MessageCreateParamsNonStreaming(**self.params(marked_jpeg(img, boxes), with_history=False)))
+                for cid, img, boxes in pages]
+        batch = self.client.messages.batches.create(requests=reqs)
+        self.log(f'    已送出批次 {batch.id}（{len(reqs)} 頁），通常幾分鐘到一小時內完成…')
+        t0 = time.time()
+        while True:
+            b = self.client.messages.batches.retrieve(batch.id)
+            if b.processing_status == 'ended':
+                break
+            n = b.request_counts
+            self.log(f'    處理中：完成 {n.succeeded + n.errored}/{len(reqs)}（{int(time.time() - t0) // 60} 分鐘）')
+            time.sleep(poll)
+        out = {}
+        for r in self.client.messages.batches.results(batch.id):
+            if r.result.type == 'succeeded':
+                try:
+                    items = self.parse(r.result.message)
+                    usd = self.cost(r.result.message.usage, batch=True) + self.fix_kana(items)
+                    self.spent += usd
+                    out[r.custom_id] = (items, usd)
+                except Exception as e:  # noqa: BLE001
+                    out[r.custom_id] = e
+            else:
+                out[r.custom_id] = RuntimeError(f'批次結果：{r.result.type}')
+        return out
+
+
+def apply_items(page, items):
+    """把 Claude 的回答放進 pages.json 的框裡：有編號的放進那個框，沒編號的照它給的位置加一個框。"""
+    W, H = page['size']
+    page['blocks'] = [b for b in page['blocks'] if not b.get('extra')]  # 重翻：上次加的框先拿掉
+    blocks = page['blocks']
+    for b in blocks:
+        b.pop('zh', None)
+    for it in items:
+        text = (it.get('text') or '').strip()
+        if not text:
+            continue
+        i = int(it.get('id') or 0)
+        if 1 <= i <= len(blocks):
+            b = blocks[i - 1]
+            if b.get('zh'):  # 同一個框有兩段：合併
+                b['zh'] += ('' if b['zh'][-1] in '…！？。，、—!?.,' else '，') + text
+                b['ja'] = b.get('ja', '') + it.get('original', '')
+            else:
+                b['zh'], b['ja'] = text, it.get('original', '')
+            continue
+        bx = it.get('box_2d') or []
+        if len(bx) == 4 and bx[2] > bx[0] and bx[3] > bx[1]:
+            y0, x0, y1, x1 = (min(1000, max(0, v)) for v in bx)
+            blocks.append({'box': [x0 * W / 1000, y0 * H / 1000, (x1 - x0) * W / 1000, (y1 - y0) * H / 1000],
+                           'ja': it.get('original', ''), 'zh': text, 'extra': True})

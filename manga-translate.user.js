@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         漫畫 AI 翻譯（Gemini）
 // @namespace    manga-ai-translate
-// @version      2.8.0
+// @version      2.9.0
 // @description  把漫畫圖片裡的日文翻成繁體中文，直接蓋在對話框上；也能把整話的圖依漫畫名稱存到電腦
 // @match        *://*/*
 // @updateURL    https://raw.githubusercontent.com/maxwell5782/manga_translator/main/manga-translate.user.js
@@ -11,6 +11,7 @@
 // @grant        GM.getValue
 // @grant        GM.setValue
 // @connect      generativelanguage.googleapis.com
+// @connect      api.anthropic.com
 // @connect      *
 // @run-at       document-idle
 // @noframes
@@ -23,6 +24,7 @@
 
   // ---------- 設定 ----------
   const DEFAULT_MODEL = 'gemini-flash-latest';
+  const DEFAULT_CLAUDE_MODEL = 'claude-opus-5-5';
   const MIN_SIDE = 250;      // 畫面上至少這麼大的圖才當作漫畫頁
   const MAX_UPLOAD = 1600;   // 上傳前縮到最長邊 1600px，省流量也省額度
   const MAX_PAGES_PER_TAP = 2;  // 「畫面上的頁」模式一次翻幾頁
@@ -34,10 +36,13 @@
   const CAN_PICK_DIR = typeof window.showDirectoryPicker === 'function' && !IS_MOBILE;
   const cfg = {
     saveMode: CAN_PICK_DIR ? await GM.getValue('saveMode', 'folder') : 'zip', // 「存」：'folder'（存到資料夾）或 'zip'
+    provider: await GM.getValue('provider', 'gemini'), // 翻譯用哪個 AI：'gemini' 或 'claude'
     apiKey: await GM.getValue('apiKey', ''),
     model: await GM.getValue('model', DEFAULT_MODEL),
+    claudeKey: await GM.getValue('claudeKey', ''),
+    claudeModel: await GM.getValue('claudeModel', DEFAULT_CLAUDE_MODEL),
     scope: await GM.getValue('scope', 'follow'), // 翻譯範圍：'follow'（跟著捲動）、'all'（整話）、'screen'（畫面上的頁）
-    detector: await GM.getValue('detector', IS_MOBILE ? 'rules' : 'ai'), // 找字方式：'ai'（comic-text-detector 模型）或 'rules'（analyzePage）
+    detector: await GM.getValue('detector', IS_MOBILE ? 'rules' : 'ai'), // 找字方式：'ai'（comic-text-detector 模型）、'rules'（analyzePage）或 'llm'（不先找字，位置交給翻譯的 AI 回報）
     ctdScore: Number(await GM.getValue('ctdScore', '0.4')) || 0.4, // AI 找字的信心門檻：越低框越多
     ctdNms: Number(await GM.getValue('ctdNms', '0.35')) || 0.35,   // 兩個框重疊超過這個比例就只留一個
     ctdSplit: (await GM.getValue('ctdSplit', 'on')) === 'on',       // 連在一起的對話框（雙泡）被框成一塊時拆開
@@ -209,17 +214,27 @@
   // ---------- 呼叫 Gemini ----------
   function buildPrompt() {
     const ctx = history.slice(-3).join('\n---\n');
+    // 「交給翻譯 AI」找字：圖上沒有紅框，位置全由 AI 回報
+    const marks = cfg.detector === 'llm'
+      ? [
+        'For each piece of text return, in this order:',
+        '- id: always 0.',
+        '- box_2d: [ymin, xmin, ymax, xmax] normalized to 0-1000 (0 is the top or left edge of the image, 1000 the bottom or right edge), tightly covering every character of that piece of text, including all columns of vertical text. Be precise: the translation is drawn over exactly this box and must hide the original text.',
+      ]
+      : [
+        'Areas of text that were detected automatically are outlined in red, with a red number label at their top-left corner. The red marks are not part of the manga: ignore them when reading.',
+        'For each piece of text return, in this order:',
+        '- id: the number of the red outline around this text, or 0 if the text has no numbered outline. Read the number carefully.',
+        '- box_2d: only when id is 0, [ymin, xmin, ymax, xmax] normalized to 0-1000 covering all of that text; when id is not 0, use [0, 0, 0, 0].',
+      ];
     return [
       'You are translating one page of a Japanese manga into Traditional Chinese as used in Taiwan (繁體中文、台灣用語).',
       'Find every piece of text a reader needs: speech bubbles, thought bubbles, narration boxes, signs, and handwritten lines.',
       'Ignore furigana (the small ruby text beside kanji), page numbers, and staff credits.',
-      'Areas of text that were detected automatically are outlined in red, with a red number label at their top-left corner. The red marks are not part of the manga: ignore them when reading.',
-      'For each piece of text return, in this order:',
-      '- id: the number of the red outline around this text, or 0 if the text has no numbered outline. Read the number carefully.',
-      '- box_2d: only when id is 0, [ymin, xmin, ymax, xmax] normalized to 0-1000 covering all of that text; when id is not 0, use [0, 0, 0, 0].',
+      ...marks,
       '- original: the Japanese text exactly as written (without furigana).',
       '- text: a natural, fluent translation that keeps each character\'s tone and is about as long as the original. Do not add explanations.',
-      'One item per balloon or box: never split one balloon into several items, and never merge two balloons into one item. Two different items must never use the same id.',
+      'One item per balloon or box: never split one balloon into several items, and never merge two balloons into one item.' + (cfg.detector === 'llm' ? '' : ' Two different items must never use the same id.'),
       'Text written outside any balloon (inner monologue floating on the background, side notes) is its own separate item: never combine it with a nearby balloon, even when the same character says both.',
       'The translation must be entirely Traditional Chinese with no Japanese kana at all (e.g. translate えっ as 咦, あら as 哎呀).',
       'Only translate sound effects if they are large and important to the story; keep those very short.',
@@ -342,13 +357,126 @@
       JSON.stringify(lines),
     ].join('\n');
     try {
-      const out = await callGemini(model, [{ text: prompt }], { type: 'ARRAY', items: { type: 'STRING' } });
+      const out = cfg.provider === 'claude'
+        ? (await callClaude([{ type: 'text', text: prompt }], CLAUDE_LINES_SCHEMA, 'low')).data.lines
+        : await callGemini(model, [{ text: prompt }], { type: 'ARRAY', items: { type: 'STRING' } });
       bad.forEach((it, k) => {
         const t = out[k];
         if (typeof t === 'string' && t.trim() && !KANA.test(t)) it.text = t.trim();
       });
     } catch (_) {
       /* 補翻失敗就保留原本的結果 */
+    }
+  }
+
+  // ---------- 呼叫 Claude ----------
+  // 每百萬 token 的美金價格（輸入, 輸出），用來估算花費
+  const CLAUDE_PRICES = {
+    'claude-opus-5-5': [4, 20], 'claude-sonnet-5-5': [2, 10], 'claude-haiku-5-5': [0.1, 0.5], 'claude-fable-5-2': [8, 40],
+  };
+  const claudeSpend = { usd: 0 }; // 這個分頁開著以來花的錢（估算）
+  const CLAUDE_PAGE_SCHEMA = {
+    type: 'object',
+    properties: {
+      items: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            id: { type: 'integer' },
+            box_2d: { type: 'array', items: { type: 'integer' } },
+            original: { type: 'string' },
+            text: { type: 'string' },
+          },
+          required: ['id', 'box_2d', 'original', 'text'],
+          additionalProperties: false,
+        },
+      },
+    },
+    required: ['items'],
+    additionalProperties: false,
+  };
+  const CLAUDE_LINES_SCHEMA = {
+    type: 'object',
+    properties: { lines: { type: 'array', items: { type: 'string' } } },
+    required: ['lines'],
+    additionalProperties: false,
+  };
+  function claudeError(status, body) {
+    const msg = body?.error?.message || '';
+    const model = cfg.claudeModel;
+    const detail = `\n（${model}，HTTP ${status}${msg ? '：' + msg.slice(0, 100) : ''}）`;
+    let text;
+    if (status === 401) text = 'Claude API 金鑰無效，請點 ⚙︎ 重新設定';
+    else if (status === 403) text = 'Claude API 金鑰沒有權限，請確認金鑰是否正確';
+    else if (status === 404) text = `找不到模型「${model}」，請點 ⚙︎ 換一個模型名稱`;
+    else if (status === 400 && /credit balance/i.test(msg)) text = 'Claude API credits 不夠了，請到 platform.claude.com 查看';
+    else if (status === 429) text = '請求太頻繁，請等一下再試';
+    else if (status >= 500) text = 'Claude 伺服器忙碌中，請稍後再試';
+    else text = '翻譯失敗';
+    const err = new Error(text + detail);
+    err.status = status;
+    return err;
+  }
+  // 送出內容，回傳 { data: 解析好的 JSON, usd: 這次大約花多少美金 }
+  function callClaude(content, schema, effort = 'medium') {
+    const model = cfg.claudeModel;
+    const body = { model, max_tokens: 16000, output_config: { effort, format: { type: 'json_schema', schema } }, messages: [{ role: 'user', content }] };
+    // 遇到安全拒答時，伺服器自動換別的模型重跑（這幾個模型支援）
+    const fallback = /^claude-(opus-5|fable-5|sonnet-5-5)/.test(model);
+    if (fallback) body.fallbacks = 'default';
+    return new Promise((resolve, reject) => {
+      GM.xmlHttpRequest({
+        method: 'POST',
+        url: 'https://api.anthropic.com/v1/messages',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': cfg.claudeKey,
+          'anthropic-version': '2026-10-21',
+          'anthropic-dangerous-direct-browser-access': 'true',
+          ...(fallback ? { 'anthropic-beta': 'server-side-fallback-2026-07-01' } : {}),
+        },
+        data: JSON.stringify(body),
+        timeout: 180000,
+        onload: (r) => {
+          let j = null;
+          try { j = JSON.parse(r.responseText); } catch (_) { /* ignore */ }
+          if (r.status !== 200 || !j) return reject(claudeError(r.status, j));
+          const [pin, pout] = CLAUDE_PRICES[j.model] || CLAUDE_PRICES[model] || CLAUDE_PRICES[DEFAULT_CLAUDE_MODEL];
+          const u = j.usage || {};
+          const usd = ((u.input_tokens || 0) * pin + (u.cache_creation_input_tokens || 0) * pin * 1.25 +
+            (u.cache_read_input_tokens || 0) * pin * 0.1 + (u.output_tokens || 0) * pout) / 1e6;
+          claudeSpend.usd += usd;
+          if (j.stop_reason === 'refusal') return reject(Object.assign(new Error('Claude 拒絕翻譯這一頁'), { noRetry: true }));
+          if (j.stop_reason === 'max_tokens') return reject(new Error('AI 回答太長被截斷，請再按一次'));
+          const text = (j.content || []).filter((b) => b.type === 'text').map((b) => b.text).join('');
+          try {
+            resolve({ data: JSON.parse(text), usd });
+          } catch (_) {
+            reject(new Error('AI 沒有回傳可用的結果，請再按一次'));
+          }
+        },
+        onerror: () => reject(new Error('連線失敗，請檢查網路')),
+        ontimeout: () => reject(new Error('等太久了，請再試一次')),
+      });
+    });
+  }
+  async function claudeWithRetry(b64, onRetry) {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const { data, usd } = await callClaude([
+          { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: b64 } },
+          { type: 'text', text: buildPrompt() },
+        ], CLAUDE_PAGE_SCHEMA);
+        const items = (data.items || []).filter((b) => b && b.text && (Number(b.id) > 0 || validBox(b.box_2d)));
+        return { items, model: cfg.claudeModel, usd };
+      } catch (e) {
+        const s = e.status || 0;
+        // 金鑰錯誤、credits 不夠、拒答：重試也沒用
+        if (e.noRetry || (s && !(s >= 500 || s === 429)) || attempt >= 2) throw e;
+        onRetry(`伺服器忙碌，重試中（${attempt + 1}/2）…`);
+        await sleep(attempt === 0 ? 2000 : 5000);
+      }
     }
   }
 
@@ -1261,21 +1389,26 @@
     setStatus(st.layer, '翻譯中…');
     try {
       const { canvas } = await imageBase64(el);
-      const A = await findText(canvas, (msg) => setStatus(st.layer, msg));
+      // 「交給翻譯 AI」：不在本機找字，送沒有紅框的圖，譯文照 AI 回報的位置放
+      const A = cfg.detector === 'llm' ? null : await findText(canvas, (msg) => setStatus(st.layer, msg));
       setStatus(st.layer, '翻譯中…');
       const b64 = markedBase64(canvas, A);
-      let { items, model } = await geminiWithRetry(b64, (msg) => setStatus(st.layer, msg));
+      const spent0 = claudeSpend.usd;
+      const onRetry = (msg) => setStatus(st.layer, msg);
+      let { items, model } = cfg.provider === 'claude' ? await claudeWithRetry(b64, onRetry) : await geminiWithRetry(b64, onRetry);
       if (items.some((i) => KANA.test(i.text))) {
         setStatus(st.layer, '補翻漏掉的日文…');
         await fixKana(items, model);
       }
       items = placeItems(items, A);
       setStatus(st.layer, null);
+      // Claude：顯示這頁和這個分頁累計大約花了多少錢
+      const cost = cfg.provider === 'claude' ? `，約 $${(claudeSpend.usd - spent0).toFixed(3)}，累計 $${claudeSpend.usd.toFixed(2)}` : '';
       if (batch) { /* 進度由排隊的地方顯示 */ }
-      else if (!items.length) toast('這頁沒有找到需要翻譯的文字');
-      else toast(`翻譯完成（${model}）` + detectNote(), detectNote() ? 6000 : 1500);
+      else if (!items.length) toast('這頁沒有找到需要翻譯的文字' + (cost ? `（${cost.slice(1)}）` : ''));
+      else toast(`翻譯完成（${model}${cost}）` + detectNote(), detectNote() ? 6000 : 2500);
       addBubbles(st.layer, items);
-      if (model !== cfg.model) offerModel(model);
+      if (cfg.provider === 'gemini' && model !== cfg.model) offerModel(model);
       st.lastW = st.lastH = 0; // 觸發重新排版
       history.push(items.map((i) => i.text).join(' / '));
       if (history.length > 10) history.shift();
@@ -1296,7 +1429,23 @@
     goBtn.textContent = on ? '…' : batch.follow ? '自' : '譯';
   }
 
+  function hasKey() {
+    return cfg.provider === 'claude' ? !!cfg.claudeKey : !!cfg.apiKey;
+  }
   async function askKey() {
+    if (cfg.provider === 'claude') {
+      const key = prompt(
+        '請貼上 Claude API 金鑰\n（到 platform.claude.com/keys/api-keys 建立，要建在有 credits 的組織）' +
+          (cfg.claudeKey ? '\n\n目前已設定：' + cfg.claudeKey.slice(0, 10) + '…' : ''),
+        ''
+      );
+      if (key !== null && key.trim()) {
+        cfg.claudeKey = key.trim();
+        await GM.setValue('claudeKey', cfg.claudeKey);
+        toast('金鑰已儲存');
+      }
+      return;
+    }
     const key = prompt(
       '請貼上 Gemini API 金鑰\n（到 aistudio.google.com 免費申請）' + (cfg.apiKey ? '\n\n目前已設定：' + cfg.apiKey.slice(0, 6) + '…' : ''),
       ''
@@ -1308,6 +1457,15 @@
     }
   }
   async function askModel() {
+    if (cfg.provider === 'claude') {
+      const model = prompt(`Claude 模型名稱（預設 ${DEFAULT_CLAUDE_MODEL}；便宜的有 claude-sonnet-5-5、claude-haiku-5-5）`, cfg.claudeModel);
+      if (model !== null && model.trim()) {
+        cfg.claudeModel = model.trim();
+        await GM.setValue('claudeModel', cfg.claudeModel);
+        toast('模型已儲存');
+      }
+      return;
+    }
     const model = prompt('模型名稱（通常不用改）', cfg.model);
     if (model !== null && model.trim()) {
       cfg.model = model.trim();
@@ -1333,7 +1491,7 @@
 
   // ---------- 按鈕大小與位置 ----------
   const SIZES = [['小', 0.8], ['中', 1], ['大', 1.3], ['特大', 1.6]];
-  const DETECTORS = [['AI 模型', 'ai'], ['規則', 'rules']];
+  const DETECTORS = [['AI 模型', 'ai'], ['規則', 'rules'], ['交給翻譯 AI', 'llm']];
   // AI 找字的數字設定：[設定名稱, 標準值]，範圍 0.01～0.99
   const CTD_PARAMS = { ctdScore: 0.4, ctdNms: 0.35 };
   const numRow = (key) => `<div class="mt-row mt-numrow">
@@ -1412,7 +1570,7 @@
       <button data-act="resetpos">按鈕放回右下角</button>
       <div class="mt-label">按「譯」時翻譯（「框」在「畫面上的頁」以外都框整話）</div>
       <div class="mt-row">${SCOPES.map(([n, v]) => `<button data-scope="${v}" class="${v === cfg.scope ? 'mt-on' : ''}">${n}</button>`).join('')}</div>
-      <div class="mt-label">找字方式</div>
+      <div class="mt-label">找字方式（「交給翻譯 AI」：不先找字，位置由 Gemini／Claude 回報）</div>
       <div class="mt-row">${DETECTORS.map(([n, v]) => `<button data-det="${v}" class="${v === cfg.detector ? 'mt-on' : ''}">${n}</button>`).join('')}</div>
       <div class="mt-label">AI 找字：信心門檻（標準 0.4；越小框越多，也越容易框到圖）</div>
       ${numRow('ctdScore')}
@@ -1423,9 +1581,10 @@
       <div class="mt-label">存圖：「存」把整話的圖存到「漫畫名稱／第幾話」資料夾</div>
       ${CAN_PICK_DIR ? `<div class="mt-row">${[['存到資料夾', 'folder'], ['打包 zip', 'zip']].map(([n, v]) => `<button data-save="${v}" class="${v === cfg.saveMode ? 'mt-on' : ''}">${n}</button>`).join('')}</div>
       <button data-act="savedir">更換存檔資料夾</button>` : '<div class="mt-label">這個瀏覽器會打包成 zip 下載，解壓縮後就是分好的資料夾</div>'}
-      <div class="mt-label">翻譯</div>
-      <button data-act="key">${cfg.apiKey ? '更換' : '設定'} API 金鑰</button>
-      <button data-act="model">更換模型（目前：${cfg.model}）</button>
+      <div class="mt-label">翻譯用的 AI（Claude 用 API credits，會顯示每頁大約花多少錢）</div>
+      <div class="mt-row">${[['Gemini', 'gemini'], ['Claude', 'claude']].map(([n, v]) => `<button data-prov="${v}" class="${v === cfg.provider ? 'mt-on' : ''}">${n}</button>`).join('')}</div>
+      <button data-act="key">${hasKey() ? '更換' : '設定'} ${cfg.provider === 'claude' ? 'Claude' : 'Gemini'} API 金鑰</button>
+      <button data-act="model">更換模型（目前：${cfg.provider === 'claude' ? cfg.claudeModel : cfg.model}）</button>
       <button data-act="close">關閉</button>`;
     m.addEventListener('click', async (e) => {
       e.stopPropagation();
@@ -1457,6 +1616,13 @@
         await GM.setValue('ctdSplit', b.dataset.split);
         m.querySelectorAll('[data-split]').forEach((x) => x.classList.toggle('mt-on', x === b));
         refreshBoxes();
+        return;
+      }
+      if (b.dataset.prov) {
+        cfg.provider = b.dataset.prov;
+        await GM.setValue('provider', cfg.provider);
+        closeMenu();
+        openMenu(); // 重畫選單：金鑰和模型按鈕跟著換
         return;
       }
       if (b.dataset.save) {
@@ -1565,6 +1731,7 @@
       boxBtn.classList.remove('mt-on');
       return;
     }
+    if (cfg.detector === 'llm') return toast('找字方式是「交給翻譯 AI」：不先找字，沒有框可以看。\n譯文會放在 AI 回報的位置', 4000);
     const vis = cfg.scope === 'screen' ? visiblePages() : allPages();
     if (!vis.length) return toast('畫面上找不到漫畫圖片');
     boxBtn.classList.add('mt-on');
@@ -1998,9 +2165,9 @@
   setInterval(() => { if (batch.follow) batchAdd(pagesNearView()); }, 800);
 
   async function onGo() {
-    if (!cfg.apiKey) {
+    if (!hasKey()) {
       await askKey();
-      if (!cfg.apiKey) return;
+      if (!hasKey()) return;
     }
     // 自動翻譯（跟著捲動）開著，或整話還在排隊：再按一次就停止（正在翻的頁會翻完）
     if (batch.follow) {

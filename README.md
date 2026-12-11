@@ -36,7 +36,7 @@
 | 翻譯中再點「譯」 | 停止（正在翻的頁會翻完）；之後再點會從沒翻的頁繼續 |
 | 按住「譯」拖曳 | 移動按鈕位置 |
 | 點「存」 | 把整話的圖存到電腦（見下面「存圖」）；存圖時再點一次停止 |
-| 點 ⚙︎ | 調整按鈕大小、存圖方式、翻譯範圍、找字方式（AI 模型／規則）和 AI 找字的參數、更換 API 金鑰或模型 |
+| 點 ⚙︎ | 調整按鈕大小、存圖方式、翻譯範圍、找字方式（AI 模型／規則／交給翻譯 AI）和 AI 找字的參數、選翻譯用的 AI（Gemini／Claude）、更換 API 金鑰或模型 |
 | 點「框」 | 不呼叫 AI，只在圖上框出腳本偵測到的文字範圍（紅框是找到的文字和編號，藍色虛線是譯文會放的位置）；再點一次清除。翻譯範圍不是「畫面上的頁」時會框整話 |
 
 ### 存圖（「存」）
@@ -59,6 +59,15 @@
 - **其他瀏覽器、iPhone**：打包成一個 zip 下載（例如 `葬送のフリーレン - 第12話.zip`），解壓縮後就是上面的資料夾。
 - 用 canvas 畫或切塊打亂的圖（部分正版平台的防複製保護）存不了，會顯示幾頁失敗。
 
+### 用 Claude 翻譯（⚙︎）
+
+有 Claude API credits 的話，可以在 ⚙︎ 的「翻譯用的 AI」選 **Claude**，第一次翻譯會要你貼上 Claude API 金鑰（到 [platform.claude.com](https://platform.claude.com/keys/api-keys) 建立，要建在有 credits 的組織裡）。金鑰跟 Gemini 的一樣，只存在瀏覽器的腳本儲存空間。
+
+- 預設模型 `claude-opus-5-5`，一頁大約 US$0.04（100 美元約可翻 2,400 頁）。在 ⚙︎「更換模型」可以改成便宜的 `claude-sonnet-5-5`（約 $0.02／頁）或 `claude-haiku-5-5`（約 $0.001／頁，品質較差）。
+- 每翻完一頁，提示會顯示這頁和這個分頁累計大約花了多少（用回傳的 token 數估算，實際以 Claude Console 的帳單為準）。
+- Claude 遇到它判斷不能處理的內容會拒絕翻譯；有開啟伺服器端的備援（server-side fallback），被拒絕時會自動換別的 Claude 模型重試一次，還是不行就顯示「Claude 拒絕翻譯這一頁」。
+- 「整話」翻譯範圍一次會翻很多頁，用 Claude 時要注意花費。
+
 ### 翻譯範圍（⚙︎）
 
 一整話放在同一頁、用捲軸往下看的網站，可以選：
@@ -66,6 +75,12 @@
 - **跟著捲動**（預設）：點一次「譯」開啟自動翻譯，按鈕變成綠色「自」。畫面上的頁和往下一個畫面內的頁會自動翻譯，捲到哪翻到哪；再點一次關閉。只翻真的有看的頁，最省 Gemini 額度。
 - **整話**：一次把這一話所有的頁排隊翻譯（同時 2 頁），從畫面上這頁開始往後翻。一話幾十頁就要呼叫 Gemini 幾十次，注意每日額度。
 - **畫面上的頁**：只翻畫面上看得到的 1～2 頁（舊的做法）。
+
+### 找字方式（⚙︎）
+
+- **AI 模型**（電腦預設）：在瀏覽器裡跑 comic-text-detector 找出文字範圍，畫上編號紅框再送給 Gemini／Claude，AI 只要回答「幾號框是什麼字、翻成什麼」。位置最準。
+- **規則**（手機預設）：不用下載模型，用圖形規則找字，比較不準。
+- **交給翻譯 AI**（實驗中）：不先找字，送沒有紅框的原圖，文字的位置也由 Gemini／Claude 回報。不用下載 95 MB 的模型，手機上也能用；但 AI 報的座標可能偏掉，譯文會蓋歪或露出原文，而且譯文是蓋在文字範圍上，不會撐滿整個對話框。這個模式下按「框」沒有東西可看。想比較的話，同一頁在「AI 模型」和「交給翻譯 AI」之間切換各翻一次。
 
 ### AI 找字的參數（⚙︎）
 
@@ -78,6 +93,74 @@
 畫面上有「框」的結果時，改了設定會馬上重新框，方便比較。這個模型的分數很兩極，在測試的 28 頁裡，最多框和最少框的設定只差約 7%（214 和 199 個框），大部分頁面不會變。
 
 還沒捲到、還沒載入的圖（`loading="lazy"`、`data-src`）會先讓它載入再翻。同一話的頁是用「跟畫面上的圖同一種 class，或在同一個容器裡」來判斷的。
+
+## 本地翻譯電腦裡的圖片（整個資料夾）
+
+用「存」存下來的漫畫，或電腦裡任何一個放漫畫圖片的資料夾，可以整個翻譯、嵌字，存成新的圖檔。翻譯有兩種：
+
+- **Claude**（預設）：整頁圖連同編號紅框送給 Claude，認字和翻譯一起做。它看得到圖，知道是誰在說話，品質最好；用 Claude API credits，預設模型一頁約 US$0.04。
+- **Sakura**（`--engine sakura`）：全部在自己電腦上跑（manga-ocr 認字 + Sakura 模型翻譯），不用網路、不用錢、沒有額度限制。
+
+找字和嵌字兩種都一樣在本地做。
+
+| 步驟 | 用什麼 | 檔案 |
+| --- | --- | --- |
+| 找字 | comic-text-detector（跟網頁版同一個模型） | `tools/model/comictextdetector.pt.onnx`（95 MB） |
+| 認字（只有 Sakura 需要） | [manga-ocr](https://github.com/kha-white/manga-ocr)（CPU） | `tools/model/manga-ocr-base/`（424 MB） |
+| 翻譯（Claude） | Claude API（`anthropic` Python 套件），預設 `claude-opus-5-5` | 金鑰存在 `tools/claude_key.json`（不進 git） |
+| 翻譯（Sakura） | [Sakura-GalTransl-7B v3.7](https://huggingface.co/SakuraLLM/Sakura-GalTransl-7B-v3.7) Q6_K，用 llama.cpp（Vulkan）在顯示卡上跑；再用 OpenCC 轉成台灣繁體 | `tools/model/Sakura-Galtransl-7B-v3.7.gguf`（6.3 GB）、`tools/llama.cpp/` |
+| 嵌字 | Pillow，微軟正黑體 | — |
+
+Python 套件裝在 `tools/.venv`（約 1.3 GB）。模型、llama.cpp、`.venv` 都不進 git，刪掉這幾個資料夾就全部移除。
+
+### 使用
+
+1. 雙擊 [`tools/translate_folder.bat`](tools/translate_folder.bat)，選一話的資料夾（例如 `D:\漫畫\葬送のフリーレン\第12話`）。第一次會跳出視窗要你貼上 Claude API 金鑰，存在 `tools/claude_key.json`；要換金鑰就刪掉這個檔案。
+2. 結果在那個資料夾裡的 `翻譯` 子資料夾：嵌好字的圖檔名跟原圖一樣（png 存 png，其他存 jpg），大小也一樣。
+
+視窗裡會列出每頁的日文 → 譯文和大約花費，最後顯示這次總共大約花多少（用回傳的 token 數估算）。
+
+其他選項（加在 bat 或 `translate_folder.py` 後面）：
+
+- `--engine sakura`：改用本地 Sakura 翻譯，不花錢。
+- `--batch`：用 Claude 的批次 API，**半價**；送出後通常幾分鐘到一小時內全部翻好，視窗會一直等到完成。各頁同時翻，所以沒有前幾頁的上下文，名字靠術語表統一。
+- 換 Claude 模型：在 `tools/claude_key.json` 加一行 `"model": "claude-sonnet-5-5"`（或 `claude-haiku-5-5`）。
+
+一頁大約：找字 0.4 秒；Claude 翻譯十幾秒到幾十秒；Sakura 認字 0.4 秒 + 翻譯 5～7 秒（RX 6650 XT，模型第一次載入要幾秒到幾十秒）。
+
+### 四個步驟可以分開跑
+
+每一步的結果都存在 `翻譯/pages.json`（每個框的位置、日文 `ja`、譯文 `zh`）和 `翻譯/_work/`（文字像素遮罩），下一步讀上一步的結果：
+
+```
+tools\.venv\Scripts\python.exe tools\translate_folder.py "資料夾" --step detect      找字
+tools\.venv\Scripts\python.exe tools\translate_folder.py "資料夾" --step ocr         認字（只有 --engine sakura 需要）
+tools\.venv\Scripts\python.exe tools\translate_folder.py "資料夾" --step translate   翻譯
+tools\.venv\Scripts\python.exe tools\translate_folder.py "資料夾" --step typeset     嵌字
+```
+
+- 已經做過的頁會跳過，中途關掉再執行會接著做；要重做加 `--redo`（例如 `--step translate --redo` 全部重翻）。
+- 譯文不滿意：直接改 `pages.json` 裡的 `zh`，再跑 `--step typeset`，不用重翻。
+- 認錯字（Sakura）：改 `ja`、刪掉那一段的 `zh`，再跑 `--engine sakura --step translate,typeset`。
+- Claude 翻譯的頁會在 `pages.json` 記下 `"translated": "claude"` 和那頁的花費 `cost_usd`；Claude 另外找到、沒有框住的字會加一個 `"extra": true` 的框。
+
+### 術語表（角色名字一致）
+
+在這一話或漫畫名稱的資料夾放 `術語表.txt`，一行一個「日文->中文」，可以加 `#備註`：
+
+```
+フリーレン->芙莉蓮
+ハイター->海塔 #勇者小隊的僧侶
+```
+
+翻譯時也會帶前面翻過的句子當上下文；接著上次翻時，會用前幾頁已經翻好的譯文。
+
+### 限制
+
+- Sakura 看不到圖，不知道哪句是誰說的；認字認錯，翻譯就會跟著錯。手寫字、很大的狀聲詞多半認不好。（Claude 沒有這個問題。）
+- 找不到對話框（例如字寫在圖上）時，譯文只放在原文的範圍裡，字會比較小。
+- 連在一起的雙泡對話框還不會拆開（網頁版的「拆開」還沒搬過來）。
+- Sakura 模型的授權是 CC-BY-NC-SA 4.0，只能非商業使用。
 
 ## 運作方式
 
