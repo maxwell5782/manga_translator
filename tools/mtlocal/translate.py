@@ -6,7 +6,9 @@ import requests
 
 from . import MODEL_DIR, TOOLS
 
-MODEL = MODEL_DIR / 'Sakura-Galtransl-7B-v3.7.gguf'
+# 有 IQ4_XS（4 GB）就用它：整個放得進 8 GB 顯示卡，不會被擠到一般記憶體而卡住；沒有才用 Q6_K（5.8 GB）
+MODELS = [MODEL_DIR / 'Sakura-Galtransl-7B-v3.7-IQ4_XS.gguf', MODEL_DIR / 'Sakura-Galtransl-7B-v3.7.gguf']
+MODEL = next((m for m in MODELS if m.exists()), MODELS[-1])
 SERVER = TOOLS / 'llama.cpp' / 'llama-server.exe'
 PORT = 8089
 URL = f'http://127.0.0.1:{PORT}'
@@ -16,6 +18,8 @@ SYSTEM = ('你是一个视觉小说翻译模型，可以通顺地使用给定的
           '注意不要混淆使役态和被动态的主语和宾语，不要擅自添加原文中没有的特殊符号，也不要擅自增加或减少换行。')
 HISTORY_LINES = 10   # 帶前面翻過的幾句當上下文
 BATCH = 10           # 一次翻幾句（模型頁面建議 7–10 句）
+TIMEOUT = 120        # 一次請求最多等幾秒；正常一批只要幾秒，等這麼久多半是 llama-server 卡住了
+MAX_LEN = 150        # 一句超過這麼長多半是認字認出的亂碼（例如廣告頁的小字），不翻
 
 
 class Server:
@@ -30,9 +34,9 @@ class Server:
             raise FileNotFoundError(f'找不到翻譯模型：{MODEL}')
         if not SERVER.exists():
             raise FileNotFoundError(f'找不到 llama-server：{SERVER}')
-        log('    啟動翻譯模型（第一次載入要幾十秒）…')
+        log(f'    啟動翻譯模型 {MODEL.name}（第一次載入要幾十秒）…')
         self.proc = subprocess.Popen(
-            [str(SERVER), '-m', str(MODEL), '--device', device, '-ngl', '999', '-c', '8192',
+            [str(SERVER), '-m', str(MODEL), '--device', device, '-ngl', '999', '-c', '4096',
              '--host', '127.0.0.1', '--port', str(PORT), '-np', '1'],
             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         for _ in range(600):
@@ -93,7 +97,7 @@ class Translator:
             'messages': [{'role': 'system', 'content': SYSTEM}, {'role': 'user', 'content': user}],
             'temperature': 0.3, 'top_p': 0.8, 'frequency_penalty': 0.1,
             'max_tokens': 80 + 60 * sum(len(s) for s in lines) // 10 + 40 * len(lines),
-        }, timeout=300)
+        }, timeout=TIMEOUT)
         r.raise_for_status()
         return r.json()['choices'][0]['message']['content'].strip()
 
