@@ -23,7 +23,9 @@
 ### 電腦（Chrome / Edge）
 
 1. 安裝 Tampermonkey 或 Violentmonkey 擴充功能。
-2. 在擴充功能裡新增腳本，把 [`manga-translate.user.js`](manga-translate.user.js) 的內容整個貼上、存檔。
+2. 打開 <https://raw.githubusercontent.com/maxwell5782/manga_translator/main/manga-translate.user.js>，Tampermonkey 會跳出安裝頁面，按「安裝」。
+   - 這樣裝的腳本會自動更新：Tampermonkey 定期檢查 GitHub 上的新版本，也可以在 Tampermonkey 的「已安裝腳本」按「檢查更新」馬上更新。
+   - 以前用「新增腳本、貼上內容」裝的：打開上面的網址一次，Tampermonkey 會顯示「更新」，按下去就換成會自動更新的版本，金鑰和設定都會保留。
 3. 打開漫畫頁面，點右下角的「譯」或「框」。第一次會下載找字模型（約 95 MB），之後存在這個網站的瀏覽器儲存空間裡，不用再下載；換到別的漫畫網站會再下載一次。
 
 ## 使用方式

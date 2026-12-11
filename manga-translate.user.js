@@ -4,6 +4,8 @@
 // @version      2.8.0
 // @description  把漫畫圖片裡的日文翻成繁體中文，直接蓋在對話框上；也能把整話的圖依漫畫名稱存到電腦
 // @match        *://*/*
+// @updateURL    https://raw.githubusercontent.com/maxwell5782/manga_translator/main/manga-translate.user.js
+// @downloadURL  https://raw.githubusercontent.com/maxwell5782/manga_translator/main/manga-translate.user.js
 // @require      https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort.webgpu.min.js
 // @grant        GM.xmlHttpRequest
 // @grant        GM.getValue
