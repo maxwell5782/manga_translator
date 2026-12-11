@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         漫畫 AI 翻譯（Gemini）
 // @namespace    manga-ai-translate
-// @version      2.9.0
+// @version      2.9.1
 // @description  把漫畫圖片裡的日文翻成繁體中文，直接蓋在對話框上；也能把整話的圖依漫畫名稱存到電腦
 // @match        *://*/*
 // @updateURL    https://raw.githubusercontent.com/maxwell5782/manga_translator/main/manga-translate.user.js
@@ -2204,4 +2204,13 @@
   boxBtn.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); if (!justDragged) onBox(); });
   setBtn.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); if (!justDragged) openMenu(); });
   saveBtn.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); if (!justDragged) onSave(); });
-})();
+})().catch((e) => {
+  // 啟動時出錯（按鈕畫不出來）：在畫面上顯示錯誤，手機上沒有主控台也看得到
+  console.error('[漫畫翻譯] 啟動失敗', e);
+  const d = document.createElement('div');
+  d.textContent = `漫畫翻譯腳本啟動失敗（點一下關閉）：\n${e && e.stack ? e.stack : e}`;
+  d.style.cssText = 'position:fixed;left:8px;right:8px;bottom:8px;z-index:2147483647;background:#b00020;color:#fff;' +
+    'font:13px/1.4 -apple-system,sans-serif;padding:10px;border-radius:8px;white-space:pre-wrap;max-height:40vh;overflow:auto';
+  d.onclick = () => d.remove();
+  (document.body || document.documentElement).appendChild(d);
+});
