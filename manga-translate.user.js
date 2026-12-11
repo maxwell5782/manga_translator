@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         漫畫 AI 翻譯（Gemini）
 // @namespace    manga-ai-translate
-// @version      3.0.1
+// @version      3.0.2
 // @description  把漫畫圖片裡的日文翻成繁體中文，直接蓋在對話框上；也能把整話的圖依漫畫名稱存到電腦
 // @match        *://*/*
 // @updateURL    https://raw.githubusercontent.com/maxwell5782/manga_translator/main/manga-translate.user.js
@@ -1243,7 +1243,7 @@ function mtShowError(msg) {
       <div class="mt-row">${SCOPES.map(([n, v]) => `<button data-scope="${v}" class="${v === cfg.scope ? 'mt-on' : ''}">${n}</button>`).join('')}</div>
       <div class="mt-label">找字方式（「交給翻譯 AI」：字的位置由 Claude／Gemini 回報；「規則」：先在本機找字、編號）</div>
       <div class="mt-row">${DETECTORS.map(([n, v]) => `<button data-det="${v}" class="${v === cfg.detector ? 'mt-on' : ''}">${n}</button>`).join('')}</div>
-      <div class="mt-label">存圖：「存」把整話的圖存到「漫畫名稱／第幾話」資料夾</div>
+      <div class="mt-label">存圖：「存」把整話的圖存到「漫畫名稱／話數」資料夾</div>
       ${CAN_PICK_DIR ? `<div class="mt-row">${[['存到資料夾', 'folder'], ['打包 zip', 'zip']].map(([n, v]) => `<button data-save="${v}" class="${v === cfg.saveMode ? 'mt-on' : ''}">${n}</button>`).join('')}</div>
       <button data-act="savedir">更換存檔資料夾</button>` : '<div class="mt-label">這個瀏覽器會打包成 zip 下載，解壓縮後就是分好的資料夾</div>'}
       <div class="mt-label">翻譯用的 AI（Claude 用 API credits，會顯示每頁大約花多少錢）</div>
@@ -1456,7 +1456,8 @@ function mtShowError(msg) {
         let manga = parts[i].slice(0, m.index).replace(/[\s\-–—:：,、・【「『(（[]+$/, '');
         if (!manga && i > 0) manga = parts[i - 1];
         if (!manga && i + 1 < parts.length) manga = parts[i + 1];
-        if (cleanName(manga)) return { manga: cleanName(manga), chapter: cleanName(m[0]) };
+        // 話數資料夾只用數字：「第12話」、「Chapter 12」都是 12
+        if (cleanName(manga)) return { manga: cleanName(manga), chapter: cleanName(chapterNum(m[0])) };
       }
     }
     // 標題看不出第幾話：漫畫名用標題第一段，話名用網址最後一段
@@ -1490,7 +1491,7 @@ function mtShowError(msg) {
     let memo = {};
     try { memo = JSON.parse(await GM.getValue('saveNames', '{}')) || {}; } catch (_) { memo = {}; }
     const manga = memo[g.manga] || g.manga;
-    const ans = prompt('存到哪個資料夾？\n格式：漫畫名稱/第幾話\n（改過的漫畫名稱會記住，下一話自動套用）', `${manga}/${g.chapter}`);
+    const ans = prompt('存到哪個資料夾？\n格式：漫畫名稱/話數\n（改過的漫畫名稱會記住，下一話自動套用）', `${manga}/${g.chapter}`);
     if (ans == null) return null;
     const segs = ans.split(/[\\/]/).map(cleanName).filter(Boolean);
     if (!segs.length) return null;
