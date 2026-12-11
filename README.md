@@ -113,7 +113,8 @@ Python 套件裝在 `tools/.venv`（約 1.3 GB）。模型、llama.cpp、`.venv`
    - 點某一話就在同一頁讀，上方和最後有上一話／下一話／回書庫。顯示的是原圖，譯文是一塊一塊疊在對話框上的圖層。
    - 點某個對話框：只有那一句切換日文原文／譯文。右下角「譯」按鈕或按 `T`：整話一起開關。
    - 滑鼠停在對話框上會顯示日文和譯文。
-   - 每一話的圖層在 `翻譯/layers/`，網頁用的資料在 `翻譯/_看漫畫.js`，原圖不會被改。搬了資料夾就重跑一次 `--step typeset`，或執行 `tools\.venv\Scripts\python.exe tools\mtlocal\viewer.py E:\manga` 重建書庫。
+   - Claude 和本地模型的譯文分開存（`翻譯/claude/`、`翻譯/sakura/`），互不覆蓋。同一話兩種都翻過，閱讀時上方可以切換「Claude／本地」，網頁會記住你選哪個；書庫的每一話下面會標出有哪幾種。
+   - 圖層和網頁用的資料都在那兩個資料夾裡，原圖不會被改。搬了資料夾就重跑一次 `--step typeset`，或執行 `tools\.venv\Scripts\python.exe tools\mtlocal\viewer.py E:\manga` 重建書庫。
    - 要嵌好字的整張圖（例如放到手機看）：加 `--full`，會在 `翻譯` 裡另外存一份，檔名跟原圖一樣。
 
 視窗裡會列出每頁的日文 → 譯文和大約花費，最後顯示這次總共大約花多少（用回傳的 token 數估算）。
@@ -128,7 +129,7 @@ Python 套件裝在 `tools/.venv`（約 1.3 GB）。模型、llama.cpp、`.venv`
 
 ### 四個步驟可以分開跑
 
-每一步的結果都存在 `翻譯/pages.json`（每個框的位置、日文 `ja`、譯文 `zh`）和 `翻譯/_work/`（文字像素遮罩），下一步讀上一步的結果：
+找字的結果存在 `翻譯/_work/`（`detect.json` 每頁的框、文字像素遮罩），兩種翻譯共用；譯文存在 `翻譯/claude/pages.json` 或 `翻譯/sakura/pages.json`（每個框的位置、日文 `ja`、譯文 `zh`）。下一步讀上一步的結果：
 
 ```
 tools\.venv\Scripts\python.exe tools\translate_folder.py "資料夾" --step detect      找字
@@ -138,7 +139,7 @@ tools\.venv\Scripts\python.exe tools\translate_folder.py "資料夾" --step type
 ```
 
 - 已經做過的頁會跳過，中途關掉再執行會接著做；要重做加 `--redo`（例如 `--step translate --redo` 全部重翻）。
-- 譯文不滿意：直接改 `pages.json` 裡的 `zh`，再跑 `--step typeset`，不用重翻。
+- 譯文不滿意：直接改那種翻譯的 `pages.json` 裡的 `zh`，再用同一種翻譯跑 `--step typeset`（本地版要加 `--engine sakura`），不用重翻。
 - 認錯字（Sakura）：改 `ja`、刪掉那一段的 `zh`，再跑 `--engine sakura --step translate,typeset`。
 - Claude 翻譯的頁會在 `pages.json` 記下 `"translated": "claude"` 和那頁的花費 `cost_usd`；Claude 另外找到、沒有框住的字會加一個 `"extra": true` 的框。
 

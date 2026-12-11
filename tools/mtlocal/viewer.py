@@ -1,7 +1,8 @@
 """看漫畫網頁：書庫根目錄（例如 E:/manga）只放一個「看漫畫.html」。
 打開先看到書庫（每部漫畫、每一話），點進去就在同一頁讀：原圖上疊每個對話框的譯文圖層，可以整話或單一對話框開關。
 
-每一話只存一個資料檔「翻譯/_看漫畫.js」（每頁的大小和圖層位置）；書庫清單在根目錄的「_書庫.js」。
+每一話每種翻譯（claude、sakura）各一個資料檔「翻譯/<翻譯方式>/_看漫畫.js」（每頁的大小和圖層位置），
+閱讀時可以切換看哪一種的譯文；書庫清單在根目錄的「_書庫.js」。
 用 <script> 載入資料（不是 fetch），所以直接雙擊用 file:// 打開也能用。
 """
 import html
@@ -15,6 +16,7 @@ NAME = '看漫畫.html'
 DATA = '_看漫畫.js'
 LIB = '_書庫.js'
 OUT_DIR = '翻譯'
+LABELS = {'claude': 'Claude', 'sakura': '本地'}
 
 
 def library_root(folder):
@@ -28,8 +30,8 @@ def url(rel):
     return '/'.join(quote(p) for p in Path(rel).parts)
 
 
-def write(out, folder, files, pages):
-    """out：翻譯資料夾；原圖在它的上一層（folder）。寫這一話的資料檔和封面，再更新書庫。回傳書庫網頁路徑。"""
+def write(eng, folder, files, pages, engine):
+    """eng：翻譯/<翻譯方式> 資料夾；原圖在 folder。寫這一話這種翻譯的資料檔和封面，再更新書庫。回傳書庫網頁路徑。"""
     root = library_root(folder)
     folder = folder.resolve()
     rel = folder.relative_to(root)
@@ -46,16 +48,16 @@ def write(out, folder, files, pages):
         layers = []
         for l in p.get('layers', []):
             b = blocks[l['block']] if l['block'] < len(blocks) else {}
-            layers.append({'src': base + quote(OUT_DIR) + '/layers/' + quote(l['file']),
+            layers.append({'src': base + quote(OUT_DIR) + '/' + quote(engine) + '/layers/' + quote(l['file']),
                            'x': l['x'], 'y': l['y'], 'w': l['w'], 'h': l['h'],
                            'ja': b.get('ja', ''), 'zh': b.get('zh', '')})
         data.append({'src': base + quote(f.name), 'w': w, 'h': h, 'layers': layers})
     js = json.dumps(data, ensure_ascii=False).replace('</', '<\\/')
-    (out / DATA).write_text(f'MT_EPISODE({json.dumps(rel.as_posix(), ensure_ascii=False)}, {js});\n', encoding='utf-8')
-    cover(files[0], out / '_work' / 'cover.jpg')
-    old = out / NAME  # 舊版每一話各一個網頁：不用了
-    if old.exists():
-        old.unlink()
+    key = json.dumps(rel.as_posix() + '#' + engine, ensure_ascii=False)
+    (eng / DATA).write_text(f'MT_EPISODE({key}, {js});\n', encoding='utf-8')
+    cover(files[0], eng.parent / '_work' / 'cover.jpg')
+    for old in (eng.parent / NAME, eng.parent / DATA):  # 舊版的網頁、資料檔：不用了
+        old.unlink(missing_ok=True)
     return library(root)
 
 
@@ -74,33 +76,41 @@ def natural_key(s):
 
 def library(root):
     """在根目錄寫看漫畫.html 和 _書庫.js：找出底下所有翻好的話（有 翻譯/_看漫畫.js 的資料夾）。"""
-    eps = []
-    for d in root.rglob(f'{OUT_DIR}/{DATA}'):
-        ep = d.parent.parent
+    found = {}
+    for d in root.rglob(f'{OUT_DIR}/*/{DATA}'):
+        engine = d.parent.name
+        if engine not in LABELS:
+            continue
+        ep = d.parent.parent.parent
         rel = ep.relative_to(root)
-        pages = {}
-        pj = d.parent / 'pages.json'
-        if pj.exists():
-            try:
-                pages = json.loads(pj.read_text(encoding='utf-8'))
-            except ValueError:
-                pass
         base = url(rel) + '/' if rel.parts else ''
-        parts = rel.parts or (root.name,)
-        eps.append({
-            'path': rel.as_posix(),
-            'series': parts[0],
-            'title': ' / '.join(parts[1:]) or parts[0],
-            'data': base + quote(OUT_DIR) + '/' + quote(DATA),
-            'cover': base + quote(OUT_DIR) + '/_work/cover.jpg',
-            'pages': len(pages),
-            'time': int(d.stat().st_mtime),
-        })
+        e = found.get(ep)
+        if e is None:
+            parts = rel.parts or (root.name,)
+            e = found[ep] = {
+                'path': rel.as_posix(),
+                'series': parts[0],
+                'title': ' / '.join(parts[1:]) or parts[0],
+                'cover': base + quote(OUT_DIR) + '/_work/cover.jpg',
+                'pages': 0,
+                'time': 0,
+                'engines': {},
+            }
+        e['engines'][engine] = base + quote(OUT_DIR) + '/' + quote(engine) + '/' + quote(DATA)
+        e['time'] = max(e['time'], int(d.stat().st_mtime))
+        try:
+            e['pages'] = max(e['pages'], len(json.loads((d.parent / 'pages.json').read_text(encoding='utf-8'))))
+        except (OSError, ValueError):
+            pass
+    eps = list(found.values())
+    for e in eps:  # Claude 排前面
+        e['engines'] = {k: e['engines'][k] for k in LABELS if k in e['engines']}
     eps.sort(key=lambda e: natural_key(e['path']))
     js = 'window.LIBRARY = ' + json.dumps(eps, ensure_ascii=False, indent=0).replace('</', '<\\/') + ';\n'
     (root / LIB).write_text(js, encoding='utf-8')
     dst = root / NAME
-    dst.write_text(PAGE.replace('__TITLE__', html.escape(root.name or str(root))), encoding='utf-8')
+    dst.write_text(PAGE.replace('__TITLE__', html.escape(root.name or str(root)))
+                   .replace('__LABELS__', json.dumps(LABELS, ensure_ascii=False)), encoding='utf-8')
     return dst
 
 
@@ -128,6 +138,11 @@ PAGE = '''<!DOCTYPE html>
   a.ep:hover img { transform: scale(1.03); }
   a.ep .n { margin-top: 6px; }
   a.ep .m { color: #888; font-size: 12px; }
+  .tag { display: inline-block; font-size: 11px; padding: 0 6px; border-radius: 8px; margin-right: 4px;
+    background: #3a3a3a; color: #ffb066; }
+  #eng { display: inline-flex; border: 1px solid #555; border-radius: 14px; overflow: hidden; }
+  #eng button { font: inherit; font-size: 13px; border: 0; padding: 3px 10px; background: none; color: #bbb; cursor: pointer; }
+  #eng button.on { background: #ff7a00; color: #fff; }
   .empty { color: #888; padding: 24px; }
   /* 閱讀 */
   #reader { background: #2b2b2b; min-height: 100vh; }
@@ -161,6 +176,12 @@ PAGE = '''<!DOCTYPE html>
 <script src="_書庫.js"></script>
 <script>
 const lib = window.LIBRARY || [];
+const LABELS = __LABELS__;
+// 要看哪一種翻譯：記住上次選的；這一話沒有那種就用有的那種
+let engine = localStorage.getItem('mt-engine') || 'claude';
+function engineOf(e) {
+  return e.engines[engine] ? engine : Object.keys(e.engines)[0];
+}
 const $ = (id) => document.getElementById(id);
 
 // ---------- 書庫 ----------
@@ -204,7 +225,14 @@ function renderHome() {
       const m = document.createElement('div');
       m.className = 'm';
       m.textContent = e.pages + ' 頁・' + new Date(e.time * 1000).toLocaleDateString();
-      a.append(img, n, m);
+      const tags = document.createElement('div');
+      for (const k of Object.keys(e.engines)) {
+        const t = document.createElement('span');
+        t.className = 'tag';
+        t.textContent = LABELS[k] || k;
+        tags.appendChild(t);
+      }
+      a.append(img, n, m, tags);
       grid.appendChild(a);
     }
     sec.append(h, grid);
@@ -223,18 +251,19 @@ for (const b of document.querySelectorAll('.sort button')) {
 // ---------- 閱讀 ----------
 const loaded = new Map();   // 每一話的資料：用 <script> 載入 翻譯/_看漫畫.js，它會呼叫 MT_EPISODE
 const waiting = new Map();
-window.MT_EPISODE = (path, pages) => {
+window.MT_EPISODE = (path, pages) => {  // path：「漫畫/話#翻譯方式」
   loaded.set(path, pages);
   (waiting.get(path) || []).forEach((f) => f(pages));
   waiting.delete(path);
 };
-function loadEpisode(e) {
-  if (loaded.has(e.path)) return Promise.resolve(loaded.get(e.path));
+function loadEpisode(e, eng) {
+  const key = e.path + '#' + eng;
+  if (loaded.has(key)) return Promise.resolve(loaded.get(key));
   return new Promise((resolve, reject) => {
-    if (!waiting.has(e.path)) waiting.set(e.path, []);
-    waiting.get(e.path).push(resolve);
+    if (!waiting.has(key)) waiting.set(key, []);
+    waiting.get(key).push(resolve);
     const s = document.createElement('script');
-    s.src = e.data;
+    s.src = e.engines[eng];
     s.onerror = () => reject(new Error('讀不到這一話的資料，可能被搬走或刪掉了'));
     document.head.appendChild(s);
   });
@@ -258,7 +287,7 @@ addEventListener('keydown', (ev) => {
   if ((ev.key === 't' || ev.key === 'T') && !ev.ctrlKey && !ev.metaKey && !ev.altKey) setAll(!on);
 });
 
-async function openEpisode(e) {
+async function openEpisode(e, keepScroll) {
   $('home').hidden = true;
   $('reader').hidden = false;
   const eps = lib.filter((x) => x.series === e.series);
@@ -275,15 +304,33 @@ async function openEpisode(e) {
   t.textContent = e.path.replaceAll('/', ' / ');
   nav.append(t);
   if (next) nav.append(link(next.title + ' ›', '#' + encodeURIComponent(next.path)));
+  const cur = engineOf(e);
+  const sw = document.createElement('span');
+  sw.id = 'eng';
+  for (const k of Object.keys(e.engines)) {
+    const b = document.createElement('button');
+    b.textContent = LABELS[k] || k;
+    b.className = k === cur ? 'on' : '';
+    b.title = Object.keys(e.engines).length > 1 ? '切換譯文' : '這一話只有這種譯文';
+    b.addEventListener('click', () => {
+      if (k === cur) return;
+      engine = k;
+      localStorage.setItem('mt-engine', k);
+      const y = scrollY;
+      openEpisode(e, y);
+    });
+    sw.appendChild(b);
+  }
+  nav.append(sw);
   if (prev) end.append(link('‹ 上一話：' + prev.title, '#' + encodeURIComponent(prev.path)));
   if (next) end.append(link('下一話：' + next.title + ' ›', '#' + encodeURIComponent(next.path)));
   end.append(link('回書庫', '#'));
   const root = $('pages');
   root.textContent = '載入中…';
-  scrollTo(0, 0);
+  if (keepScroll == null) scrollTo(0, 0);
   let pages;
   try {
-    pages = await loadEpisode(e);
+    pages = await loadEpisode(e, cur);
   } catch (err) {
     root.textContent = err.message;
     return;
@@ -313,6 +360,7 @@ async function openEpisode(e) {
     }
     root.appendChild(pg);
   }
+  if (keepScroll != null) scrollTo(0, keepScroll);  // 切換譯文：停在同一個地方
 }
 
 // 網址 #漫畫/第幾話：重新整理或上一頁也會停在同一話
