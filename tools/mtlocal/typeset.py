@@ -56,6 +56,18 @@ def erase(img, regions):
     return cv2.inpaint(img, region, 3, cv2.INPAINT_TELEA) if region.any() else img
 
 
+def inside(blocks, img):
+    """把框裁到圖片範圍內（AI 回報的框可能超出圖片邊緣）。"""
+    H, W = img.shape[:2]
+    out = []
+    for b in blocks:
+        x, y, w, h = b['box']
+        x0, y0 = min(max(0, x), W - 1), min(max(0, y), H - 1)
+        x1, y1 = min(max(x0 + 1, x + w), W), min(max(y0 + 1, y + h), H)
+        out.append({**b, 'box': [x0, y0, x1 - x0, y1 - y0]})
+    return out
+
+
 def text_area(img, box):
     """譯文可以放的範圍：對話框（從框中心往外填同色的區域）內側；找不到對話框就用原文的框。"""
     x, y, w, h = box
@@ -226,6 +238,7 @@ def put_text(img, area, text, max_size):
 def layers(img, mask, blocks):
     """每個有譯文的框各做一塊透明圖：擦掉原文的地方加上譯文，其他地方透明。
     回傳 [(blocks 裡的編號, x, y, RGBA 的 PIL 圖)]，疊在原圖的 (x, y) 就跟嵌好字的整張圖一樣。"""
+    blocks = inside(blocks, img)
     idx = [i for i, b in enumerate(blocks) if b.get('zh')]
     if not idx:
         return []
@@ -253,7 +266,7 @@ def layers(img, mask, blocks):
 
 def typeset(img, mask, blocks):
     """img：BGR 圖；blocks：[{'box': [x,y,w,h], 'zh': '…'}]。回傳嵌好字的 BGR 圖。"""
-    todo = [b for b in blocks if b.get('zh')]
+    todo = [b for b in inside(blocks, img) if b.get('zh')]
     clean = erase(img, regions_of(img, mask, todo))
     H, W = img.shape[:2]
     max_size = max(14, round(min(W, H) * 0.035))
