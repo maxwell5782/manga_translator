@@ -1,12 +1,11 @@
 // ==UserScript==
 // @name         漫畫 AI 翻譯（Gemini）
 // @namespace    manga-ai-translate
-// @version      2.9.2
+// @version      3.0.0
 // @description  把漫畫圖片裡的日文翻成繁體中文，直接蓋在對話框上；也能把整話的圖依漫畫名稱存到電腦
 // @match        *://*/*
 // @updateURL    https://raw.githubusercontent.com/maxwell5782/manga_translator/main/manga-translate.user.js
 // @downloadURL  https://raw.githubusercontent.com/maxwell5782/manga_translator/main/manga-translate.user.js
-// @require      https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort.webgpu.min.js
 // @grant        GM.xmlHttpRequest
 // @grant        GM.getValue
 // @grant        GM.setValue
@@ -46,22 +45,20 @@ function mtShowError(msg) {
   const MAX_PAGES_PER_TAP = 2;  // 「畫面上的頁」模式一次翻幾頁
   const BATCH_CONCURRENCY = 2;  // 「整話」模式同時翻幾頁
 
-  // 手機、平板預設用規則找字（AI 模型 95 MB，太大）；電腦預設用 AI 模型
   const IS_MOBILE = /iPhone|iPad|iPod|Android|Mobile/i.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
   // 電腦上的 Chrome、Edge 可以直接寫進選好的資料夾；其他瀏覽器改成打包 zip 下載
   const CAN_PICK_DIR = typeof window.showDirectoryPicker === 'function' && !IS_MOBILE;
   const cfg = {
     saveMode: CAN_PICK_DIR ? await GM.getValue('saveMode', 'folder') : 'zip', // 「存」：'folder'（存到資料夾）或 'zip'
-    provider: await GM.getValue('provider', 'gemini'), // 翻譯用哪個 AI：'gemini' 或 'claude'
+    provider: await GM.getValue('provider', 'claude'), // 翻譯用哪個 AI：'claude' 或 'gemini'
     apiKey: await GM.getValue('apiKey', ''),
     model: await GM.getValue('model', DEFAULT_MODEL),
     claudeKey: await GM.getValue('claudeKey', ''),
     claudeModel: await GM.getValue('claudeModel', DEFAULT_CLAUDE_MODEL),
     scope: await GM.getValue('scope', 'follow'), // 翻譯範圍：'follow'（跟著捲動）、'all'（整話）、'screen'（畫面上的頁）
-    detector: await GM.getValue('detector', IS_MOBILE ? 'rules' : 'ai'), // 找字方式：'ai'（comic-text-detector 模型）、'rules'（analyzePage）或 'llm'（不先找字，位置交給翻譯的 AI 回報）
-    ctdScore: Number(await GM.getValue('ctdScore', '0.4')) || 0.4, // AI 找字的信心門檻：越低框越多
-    ctdNms: Number(await GM.getValue('ctdNms', '0.35')) || 0.35,   // 兩個框重疊超過這個比例就只留一個
-    ctdSplit: (await GM.getValue('ctdSplit', 'on')) === 'on',       // 連在一起的對話框（雙泡）被框成一塊時拆開
+    // 找字方式：'llm'（不先找字，位置交給翻譯的 AI 回報）或 'rules'（在本機用規則找字、編號）
+    // 以前的 'ai'（瀏覽器裡跑的找字模型）已經拿掉，改成 'llm'
+    detector: (await GM.getValue('detector', 'llm')) === 'rules' ? 'rules' : 'llm',
   };
 
   const results = new Map(); // element -> { layer, src, shown, lastW, lastH }
@@ -110,11 +107,6 @@ function mtShowError(msg) {
       cursor:pointer;-webkit-tap-highlight-color:transparent}
     #mt-menu button.mt-on{background:#2f6fde}
     #mt-menu .mt-label{font-size:13px;opacity:.7;margin-top:4px}
-    #mt-menu .mt-numrow{align-items:center}
-    #mt-menu .mt-numrow input[type=range]{flex:1;min-width:0;margin:0;accent-color:#2f6fde}
-    #mt-menu .mt-numrow input[type=number]{all:unset;box-sizing:border-box;width:58px;padding:7px 6px;border-radius:8px;
-      background:rgba(255,255,255,.12);color:#fff;text-align:center;font:15px/1.2 -apple-system,sans-serif}
-    #mt-menu .mt-numrow button{flex:0 0 auto;padding:7px 10px}
     #mt-toast{position:fixed;left:50%;bottom:calc(env(safe-area-inset-bottom,0px) + 160px);transform:translateX(-50%);
       max-width:80vw;background:rgba(0,0,0,.85);color:#fff;font:15px/1.4 -apple-system,"PingFang TC",sans-serif;
       padding:10px 14px;border-radius:12px;z-index:2147483647;text-align:center;white-space:pre-line;pointer-events:none;
@@ -873,359 +865,12 @@ function mtShowError(msg) {
     };
   }
 
-  // ---------- AI 找字（comic-text-detector，onnxruntime-web） ----------
-  // 模型在瀏覽器裡跑：優先 WebGPU，不行就用 WASM（CPU）。任何一步失敗都退回 analyzePage 的規則。
-  // 前後處理跟 tools/run_ctd.py 一樣，說明見 docs/text-detector.md。
-  const CTD = {
-    ORT_DIST: 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/', // 要跟 @require 的版本一樣
-    MODEL_URLS: [
-      'https://github.com/zyddnys/manga-image-translator/releases/download/beta-0.2.1/comictextdetector.pt.onnx',
-      'https://huggingface.co/mayocream/comic-text-detector-onnx/resolve/main/comic-text-detector.onnx', // 同一個檔案的鏡像
-    ],
-    MODEL_BYTES: 94669756,
-    CACHE_KEY: 'comictextdetector.pt.onnx',
-    S: 1024,
-    session: null,   // Promise<{ sess, ep }>
-    failed: '',      // 這次開網頁已經失敗過的原因（之後直接用規則，不再重試）
-    queue: Promise.resolve(), // 同一個模型一次只算一頁
-  };
-
-  function withTimeout(p, ms, msg) {
-    let t;
-    return Promise.race([p, new Promise((_, rej) => { t = setTimeout(() => rej(new Error(msg)), ms); })]).finally(() => clearTimeout(t));
+  // 找字（「規則」模式）：在本機用規則找出文字範圍並編號
+  async function findText(canvas) {
+    return analyzePage(canvas);
   }
-
-  // 模型存在這個網站的 IndexedDB（每個網站各存一份，只在第一次下載）
-  function ctdDb() {
-    return new Promise((resolve, reject) => {
-      const rq = indexedDB.open('mt-ctd', 1);
-      rq.onupgradeneeded = () => rq.result.createObjectStore('files');
-      rq.onsuccess = () => resolve(rq.result);
-      rq.onerror = () => reject(rq.error);
-    });
-  }
-  async function ctdCacheGet() {
-    try {
-      const db = await ctdDb();
-      const v = await new Promise((resolve, reject) => {
-        const rq = db.transaction('files').objectStore('files').get(CTD.CACHE_KEY);
-        rq.onsuccess = () => resolve(rq.result);
-        rq.onerror = () => reject(rq.error);
-      });
-      db.close();
-      if (v instanceof Blob && v.size === CTD.MODEL_BYTES) return await v.arrayBuffer();
-    } catch (_) { /* 沒有快取或不能用 IndexedDB：重新下載 */ }
-    return null;
-  }
-  async function ctdCachePut(buf) {
-    try {
-      const db = await ctdDb();
-      await new Promise((resolve, reject) => {
-        const tx = db.transaction('files', 'readwrite');
-        tx.objectStore('files').put(new Blob([buf]), CTD.CACHE_KEY);
-        tx.oncomplete = resolve;
-        tx.onerror = () => reject(tx.error);
-      });
-      db.close();
-    } catch (_) { /* 存不了就算了，下次再下載 */ }
-  }
-  function gmFetchBuffer(url, onProgress) {
-    return new Promise((resolve, reject) => {
-      GM.xmlHttpRequest({
-        method: 'GET',
-        url,
-        responseType: 'arraybuffer',
-        timeout: 10 * 60 * 1000,
-        onprogress: (e) => onProgress && onProgress(e.loaded, e.total || CTD.MODEL_BYTES),
-        onload: (r) => (r.status >= 200 && r.status < 300 && r.response ? resolve(r.response) : reject(new Error('HTTP ' + r.status))),
-        onerror: () => reject(new Error('連線失敗')),
-        ontimeout: () => reject(new Error('下載逾時')),
-      });
-    });
-  }
-  async function ctdModel(onStatus) {
-    let buf = await ctdCacheGet();
-    if (buf) return buf;
-    let err;
-    for (const url of CTD.MODEL_URLS) {
-      try {
-        onStatus('下載找字模型（95 MB，只需一次）…');
-        buf = await gmFetchBuffer(url, (n, total) => onStatus(`下載找字模型 ${Math.floor((n / total) * 100)}%（只需一次）`));
-        if (buf.byteLength !== CTD.MODEL_BYTES) throw new Error('檔案大小不對');
-        await ctdCachePut(buf);
-        return buf;
-      } catch (e) { err = e; }
-    }
-    throw new Error('模型下載失敗：' + (err && err.message));
-  }
-  async function ctdLoad(onStatus) {
-    if (typeof ort === 'undefined') throw new Error('onnxruntime-web 沒有載入');
-    ort.env.wasm.wasmPaths = CTD.ORT_DIST;
-    ort.env.wasm.numThreads = 1; // 不需要 SharedArrayBuffer 和 worker
-    ort.env.wasm.proxy = false;
-    const buf = await ctdModel(onStatus);
-    onStatus('載入找字模型…');
-    const eps = [];
-    if (navigator.gpu) {
-      try { if (await navigator.gpu.requestAdapter()) eps.push('webgpu'); } catch (_) { /* 沒有 GPU */ }
-    }
-    eps.push('wasm');
-    let err;
-    for (const ep of eps) {
-      try {
-        const sess = await withTimeout(ort.InferenceSession.create(buf, { executionProviders: [ep] }), 120000, '載入模型逾時');
-        console.info('[漫畫翻譯] 找字模型使用', ep);
-        return { sess, ep };
-      } catch (e) { err = e; console.warn('[漫畫翻譯] 找字模型無法用', ep, e); }
-    }
-    throw err || new Error('無法建立模型');
-  }
-
-  // 等比縮到長邊 1024，貼在左上角，其他補黑；轉成 [1,3,1024,1024] 的 0–1 RGB
-  function ctdInput(canvas) {
-    const S = CTD.S, W = canvas.width, H = canvas.height;
-    const r = Math.min(S / H, S / W);
-    const c = document.createElement('canvas');
-    c.width = S;
-    c.height = S;
-    const ctx = c.getContext('2d', { willReadFrequently: true });
-    ctx.fillStyle = '#000';
-    ctx.fillRect(0, 0, S, S);
-    ctx.imageSmoothingQuality = 'medium';
-    ctx.drawImage(canvas, 0, 0, Math.round(W * r), Math.round(H * r));
-    const px = ctx.getImageData(0, 0, S, S).data;
-    const N = S * S;
-    const x = new Float32Array(3 * N);
-    for (let i = 0, p = 0; i < N; i++, p += 4) {
-      x[i] = px[p] / 255;
-      x[N + i] = px[p + 1] / 255;
-      x[2 * N + i] = px[p + 2] / 255;
-    }
-    return { x, r };
-  }
-  // blk 每列 cx, cy, w, h, obj, cls0, cls1；分數 > minScore、NMS（IoU > nms 的只留分數高的），換回原圖座標，照閱讀順序排
-  // 參考實作 tools/run_ctd.py 用的是 0.4 和 0.35（選單的「標準」）
-  function ctdBoxes(blk, rows, r, W, H, minScore = 0.4, nms = 0.35) {
-    const cand = [];
-    for (let i = 0; i < rows; i++) {
-      const o = i * 7;
-      const score = blk[o + 4] * Math.max(blk[o + 5], blk[o + 6]);
-      if (!(score > minScore)) continue;
-      const bw = blk[o + 2], bh = blk[o + 3];
-      cand.push({ x: blk[o] - bw / 2, y: blk[o + 1] - bh / 2, w: bw, h: bh, score });
-    }
-    cand.sort((a, b) => b.score - a.score);
-    const keep = [];
-    for (const a of cand) {
-      const overlaps = keep.some((b) => {
-        const ix = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
-        const iy = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
-        if (ix <= 0 || iy <= 0) return false;
-        const inter = ix * iy;
-        return inter / (a.w * a.h + b.w * b.h - inter) > nms;
-      });
-      if (!overlaps) keep.push(a);
-    }
-    const out = keep.map((b) => ({ x: b.x / r, y: b.y / r, w: b.w / r, h: b.h / r }));
-    out.sort((a, b) => Math.round(a.y / (H / 12)) - Math.round(b.y / (H / 12)) || (b.x + b.w) - (a.x + a.w));
-    return out;
-  }
-
-  // 模型偶爾把連在一起的兩個對話框（雙泡、三泡）框成一塊。拆開的條件：
-  // 1. 框裡的直書字依「行」分組：相鄰兩行上下範圍重疊不到一半，就是不同組（可能在不同的泡泡）
-  // 2. 兩組之間的白色區域有「頸部」：連接兩組最寬的路徑，最窄處不到兩邊泡泡寬度的一半
-  //    （同一個圓泡泡裡排成階梯狀的字沒有頸部，不會被拆）
-  // 全部在模型的 1024×1024 輸入圖上算：x 是輸入（CHW，0–1），seg 是文字像素的機率
-  const SPLIT_NECK = 0.5;
-  function ctdSplitBoxes(boxes, x, seg, r, H) {
-    const S = CTD.S, N = S * S;
-    const out = [];
-    for (const b of boxes) {
-      const parts = ctdSplitOne([b.x * r, b.y * r, b.w * r, b.h * r], x, seg, S, N);
-      if (parts.length < 2) { out.push(b); continue; }
-      for (const q of parts) out.push({ x: q[0] / r, y: q[1] / r, w: q[2] / r, h: q[3] / r });
-    }
-    out.sort((a, b) => Math.round(a.y / (H / 12)) - Math.round(b.y / (H / 12)) || (b.x + b.w) - (a.x + a.w));
-    return out;
-  }
-  function ctdSplitOne(b, x, seg, S, N) {
-    const x0 = Math.max(0, Math.floor(b[0])), y0 = Math.max(0, Math.floor(b[1]));
-    const x1 = Math.min(S, Math.ceil(b[0] + b[2])), y1 = Math.min(S, Math.ceil(b[1] + b[3]));
-    const bw = x1 - x0, bh = y1 - y0;
-    if (bw < 4 || bh < 4) return [b];
-    const isText = (X, Y) => seg[Y * S + X] > 0.3;
-    // 1. 一行一行（每個 x 至少 2 個文字像素算有字）
-    const cols = [];
-    let total = 0;
-    for (let i = 0; i < bw;) {
-      let n = 0;
-      for (let j = 0; j < bh; j++) if (isText(x0 + i, y0 + j)) n++;
-      if (n < 2) { i++; continue; }
-      const c = { x0: i, x1: i, y0: bh, y1: -1, n: 0 };
-      for (; i < bw; i++) {
-        let k = 0;
-        for (let j = 0; j < bh; j++) if (isText(x0 + i, y0 + j)) { k++; if (j < c.y0) c.y0 = j; if (j > c.y1) c.y1 = j; }
-        if (k < 2) break;
-        c.x1 = i;
-        c.n += k;
-      }
-      total += c.n;
-      cols.push(c);
-    }
-    if (total < 30 || cols.length < 2) return [b];
-    const groups = [{ ...cols[cols.length - 1] }]; // 由右到左
-    for (let k = cols.length - 2; k >= 0; k--) {
-      const g = groups[groups.length - 1], c = cols[k];
-      const ov = Math.min(g.y1, c.y1) - Math.max(g.y0, c.y0);
-      if (ov >= 0.5 * Math.min(g.y1 - g.y0, c.y1 - c.y0)) {
-        g.x0 = Math.min(g.x0, c.x0); g.y0 = Math.min(g.y0, c.y0); g.y1 = Math.max(g.y1, c.y1); g.n += c.n;
-      } else groups.push({ ...c });
-    }
-    const gs = groups.filter((g) => g.n >= total * 0.15);
-    if (gs.length < 2) return [b];
-    // 2. 白色區域（白底或字）的距離圖，範圍比框大一點（泡泡會超出字的範圍）
-    const M = Math.round(Math.max(bw, bh) * 0.15);
-    const X0 = Math.max(0, x0 - M), Y0 = Math.max(0, y0 - M), X1 = Math.min(S, x1 + M), Y1 = Math.min(S, y1 + M);
-    const w = X1 - X0, h = Y1 - Y0, INF = 1e9;
-    const dist = new Float32Array(w * h);
-    for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) {
-      const p = (Y0 + j) * S + X0 + i;
-      const gray = (0.299 * x[p] + 0.587 * x[N + p] + 0.114 * x[2 * N + p]) * 255;
-      dist[j * w + i] = gray >= 170 || seg[p] > 0.3 ? INF : 0;
-    }
-    const A = 0.955, B = 1.3693; // 跟 OpenCV DIST_L2（3×3）一樣的權重
-    for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) {
-      const k = j * w + i;
-      let d = dist[k];
-      if (!d) continue;
-      if (i > 0) d = Math.min(d, dist[k - 1] + A);
-      if (j > 0) {
-        d = Math.min(d, dist[k - w] + A);
-        if (i > 0) d = Math.min(d, dist[k - w - 1] + B);
-        if (i < w - 1) d = Math.min(d, dist[k - w + 1] + B);
-      }
-      dist[k] = d;
-    }
-    for (let j = h - 1; j >= 0; j--) for (let i = w - 1; i >= 0; i--) {
-      const k = j * w + i;
-      let d = dist[k];
-      if (!d) continue;
-      if (i < w - 1) d = Math.min(d, dist[k + 1] + A);
-      if (j < h - 1) {
-        d = Math.min(d, dist[k + w] + A);
-        if (i < w - 1) d = Math.min(d, dist[k + w + 1] + B);
-        if (i > 0) d = Math.min(d, dist[k + w - 1] + B);
-      }
-      dist[k] = d;
-    }
-    // 一塊字裡離邊界最遠的點（它所在泡泡的中心附近）
-    const seedOf = (g) => {
-      let best = -1, bv = -1;
-      for (let j = g.y0; j <= g.y1; j++) for (let i = g.x0; i <= g.x1; i++) {
-        const k = (y0 - Y0 + j) * w + (x0 - X0 + i);
-        if (dist[k] > bv) { bv = dist[k]; best = k; }
-      }
-      return best;
-    };
-    const seeds = gs.map(seedOf);
-    const seen = new Uint8Array(w * h), queue = new Int32Array(w * h);
-    const reach = (a, c, t) => { // 只走 dist ≥ t 的地方，a 走得到 c 嗎（4 連通）
-      seen.fill(0);
-      let head = 0, tail = 0;
-      queue[tail++] = a; seen[a] = 1;
-      while (head < tail) {
-        const k = queue[head++];
-        if (k === c) return true;
-        const i = k % w;
-        for (const n of [i > 0 ? k - 1 : -1, i < w - 1 ? k + 1 : -1, k - w, k + w]) {
-          if (n < 0 || n >= w * h || seen[n] || dist[n] < t) continue;
-          seen[n] = 1; queue[tail++] = n;
-        }
-      }
-      return false;
-    };
-    const neck = (a, c) => {
-      let lo = 0, hi = Math.min(dist[a], dist[c]);
-      if (hi >= INF / 2) return INF; // 整片都是白的
-      for (let it = 0; it < 10; it++) {
-        const mid = (lo + hi) / 2;
-        if (reach(a, c, mid)) lo = mid; else hi = mid;
-      }
-      return lo;
-    };
-    // 相鄰兩組之間有頸部，就是不同的泡泡
-    const lobes = [seeds[0]];
-    for (let k = 1; k < gs.length; k++) {
-      const a = seeds[k - 1], c = seeds[k];
-      if (neck(a, c) < SPLIT_NECK * Math.min(dist[a], dist[c])) lobes.push(c);
-    }
-    if (lobes.length < 2) return [b];
-    // 每一行分給跟它連得最寬的泡泡（分組時可能把隔壁泡泡的一行併進來）
-    const keep = lobes.map(() => []);
-    for (const c of cols) {
-      const sc = seedOf(c);
-      let best = 0, bv = -1;
-      lobes.forEach((l, k) => { const v = neck(sc, l); if (v > bv) { bv = v; best = k; } });
-      keep[best].push(c);
-    }
-    if (keep.filter((grp) => grp.length).length < 2) return [b];
-    return keep.filter((grp) => grp.length).map((grp) => {
-      const gx0 = Math.min(...grp.map((g) => g.x0)), gx1 = Math.max(...grp.map((g) => g.x1));
-      const gy0 = Math.min(...grp.map((g) => g.y0)), gy1 = Math.max(...grp.map((g) => g.y1));
-      return [x0 + gx0 - 1, y0 + gy0 - 1, gx1 - gx0 + 3, gy1 - gy0 + 3];
-    });
-  }
-
-  // 用模型找字。回傳跟 analyzePage 一樣的形狀；不能用就回傳 null（呼叫的地方退回規則）
-  async function detectText(canvas, onStatus = () => {}) {
-    if (cfg.detector !== 'ai' || CTD.failed) return null;
-    try {
-      if (!CTD.session) CTD.session = ctdLoad(onStatus);
-      const { sess } = await CTD.session;
-      onStatus('找字中…');
-      const W = canvas.width, H = canvas.height;
-      const { x, r } = ctdInput(canvas);
-      const job = CTD.queue.then(() => withTimeout(
-        sess.run({ images: new ort.Tensor('float32', x, [1, 3, CTD.S, CTD.S]) }, cfg.ctdSplit ? ['blk', 'seg'] : ['blk']),
-        60000, '找字逾時'));
-      CTD.queue = job.catch(() => {});
-      const res = await job;
-      const blk = typeof res.blk.getData === 'function' ? await res.blk.getData() : res.blk.data;
-      let boxes = ctdBoxes(blk, res.blk.dims[1], r, W, H, cfg.ctdScore, cfg.ctdNms);
-      if (cfg.ctdSplit && boxes.length) {
-        const seg = typeof res.seg.getData === 'function' ? await res.seg.getData() : res.seg.data;
-        boxes = ctdSplitBoxes(boxes, x, seg, r, H);
-      }
-      const cands = boxes.slice(0, 60).map((b) => {
-        const cd = {
-          minX: Math.max(0, Math.floor(b.x)), minY: Math.max(0, Math.floor(b.y)),
-          maxX: Math.min(W - 1, Math.ceil(b.x + b.w)), maxY: Math.min(H - 1, Math.ceil(b.y + b.h)),
-          region: 0,
-        };
-        // 大約一個字的大小：只用來決定譯文框要比文字範圍大多少
-        cd.char = Math.max(8, Math.min(cd.maxX - cd.minX, cd.maxY - cd.minY, Math.max(W, H) * 0.02));
-        cd.outer = { minX: cd.minX, minY: cd.minY, maxX: cd.maxX, maxY: cd.maxY };
-        return cd;
-      });
-      return {
-        cands, w: W, h: H, byModel: true,
-        regionBox: (cd) => regionBoxOf(cd, W, H, null),
-        snapText: (b) => snapTextOf(b, cands, W, H),
-      };
-    } catch (e) {
-      CTD.failed = (e && e.message) || String(e);
-      CTD.session = null;
-      console.warn('[漫畫翻譯] AI 找字失敗，改用規則', e);
-      return null;
-    }
-  }
-  // 找字：先用 AI 模型，不能用就用規則
-  async function findText(canvas, onStatus) {
-    return (await detectText(canvas, onStatus)) || analyzePage(canvas);
-  }
-  // 加在完成提示後面：AI 找字失敗、改用規則時說明原因
   function detectNote() {
-    return cfg.detector === 'ai' && CTD.failed ? `\n（AI 找字不能用，已改用規則：${CTD.failed}）` : '';
+    return '';
   }
 
   // 在要送給 AI 的圖上畫出文字範圍的紅框和編號
@@ -1508,13 +1153,7 @@ function mtShowError(msg) {
 
   // ---------- 按鈕大小與位置 ----------
   const SIZES = [['小', 0.8], ['中', 1], ['大', 1.3], ['特大', 1.6]];
-  const DETECTORS = [['AI 模型', 'ai'], ['規則', 'rules'], ['交給翻譯 AI', 'llm']];
-  // AI 找字的數字設定：[設定名稱, 標準值]，範圍 0.01～0.99
-  const CTD_PARAMS = { ctdScore: 0.4, ctdNms: 0.35 };
-  const numRow = (key) => `<div class="mt-row mt-numrow">
-        <input type="range" min="0.01" max="0.99" step="0.01" value="${cfg[key]}" data-num="${key}">
-        <input type="number" min="0.01" max="0.99" step="0.01" value="${cfg[key]}" data-num="${key}">
-        <button data-reset="${key}">標準</button></div>`;
+  const DETECTORS = [['交給翻譯 AI', 'llm'], ['規則', 'rules']];
   const SCOPES = [['跟著捲動', 'follow'], ['整話', 'all'], ['畫面上的頁', 'screen']];
   let uiScale = Number(await GM.getValue('uiScale', '1')) || 1;
   let uiPos = null; // { rx, ry }：左上角在畫面中的比例位置
@@ -1587,14 +1226,8 @@ function mtShowError(msg) {
       <button data-act="resetpos">按鈕放回右下角</button>
       <div class="mt-label">按「譯」時翻譯（「框」在「畫面上的頁」以外都框整話）</div>
       <div class="mt-row">${SCOPES.map(([n, v]) => `<button data-scope="${v}" class="${v === cfg.scope ? 'mt-on' : ''}">${n}</button>`).join('')}</div>
-      <div class="mt-label">找字方式（「交給翻譯 AI」：不先找字，位置由 Gemini／Claude 回報）</div>
+      <div class="mt-label">找字方式（「交給翻譯 AI」：字的位置由 Claude／Gemini 回報；「規則」：先在本機找字、編號）</div>
       <div class="mt-row">${DETECTORS.map(([n, v]) => `<button data-det="${v}" class="${v === cfg.detector ? 'mt-on' : ''}">${n}</button>`).join('')}</div>
-      <div class="mt-label">AI 找字：信心門檻（標準 0.4；越小框越多，也越容易框到圖）</div>
-      ${numRow('ctdScore')}
-      <div class="mt-label">AI 找字：重疊的框（標準 0.35；兩框重疊超過這個比例只留一個，越小越容易併成一個）</div>
-      ${numRow('ctdNms')}
-      <div class="mt-label">AI 找字：連在一起的對話框被框成一塊時</div>
-      <div class="mt-row">${[['拆開', 'on'], ['不拆', 'off']].map(([n, v]) => `<button data-split="${v}" class="${(v === 'on') === cfg.ctdSplit ? 'mt-on' : ''}">${n}</button>`).join('')}</div>
       <div class="mt-label">存圖：「存」把整話的圖存到「漫畫名稱／第幾話」資料夾</div>
       ${CAN_PICK_DIR ? `<div class="mt-row">${[['存到資料夾', 'folder'], ['打包 zip', 'zip']].map(([n, v]) => `<button data-save="${v}" class="${v === cfg.saveMode ? 'mt-on' : ''}">${n}</button>`).join('')}</div>
       <button data-act="savedir">更換存檔資料夾</button>` : '<div class="mt-label">這個瀏覽器會打包成 zip 下載，解壓縮後就是分好的資料夾</div>'}
@@ -1622,16 +1255,8 @@ function mtShowError(msg) {
       }
       if (b.dataset.det) {
         cfg.detector = b.dataset.det;
-        CTD.failed = ''; // 重新選 AI 模型時再試一次
         await GM.setValue('detector', cfg.detector);
         m.querySelectorAll('[data-det]').forEach((x) => x.classList.toggle('mt-on', x === b));
-        refreshBoxes();
-        return;
-      }
-      if (b.dataset.split) {
-        cfg.ctdSplit = b.dataset.split === 'on';
-        await GM.setValue('ctdSplit', b.dataset.split);
-        m.querySelectorAll('[data-split]').forEach((x) => x.classList.toggle('mt-on', x === b));
         refreshBoxes();
         return;
       }
@@ -1646,10 +1271,6 @@ function mtShowError(msg) {
         cfg.saveMode = b.dataset.save;
         await GM.setValue('saveMode', cfg.saveMode);
         m.querySelectorAll('[data-save]').forEach((x) => x.classList.toggle('mt-on', x === b));
-        return;
-      }
-      if (b.dataset.reset) {
-        setNum(b.dataset.reset, CTD_PARAMS[b.dataset.reset], true);
         return;
       }
       const act = b.dataset.act;
@@ -1670,27 +1291,6 @@ function mtShowError(msg) {
           if (err.name !== 'AbortError') toast(`不能用這個資料夾：${err.message || err}`, 6000);
         }
       }
-    });
-    // 數字設定：拖滑桿或輸入數字，停下來 0.4 秒後存檔並重新框
-    const numTimers = {}; // 每個設定各自一個計時器，連續改兩個設定時都會存到
-    // typing：正在輸入的那一格先不改寫（不然打「0.3」打到「0」就會被改掉）
-    function setNum(key, v, now, typing = null) {
-      v = Math.round(Math.min(0.99, Math.max(0.01, v)) * 100) / 100;
-      cfg[key] = v;
-      m.querySelectorAll(`[data-num="${key}"]`).forEach((x) => { if (x !== typing && Number(x.value) !== v) x.value = v; });
-      clearTimeout(numTimers[key]);
-      numTimers[key] = setTimeout(() => GM.setValue(key, String(cfg[key])), now ? 0 : 400);
-      clearTimeout(numTimers.redraw);
-      numTimers.redraw = setTimeout(refreshBoxes, now ? 0 : 400);
-    }
-    m.addEventListener('input', (e) => {
-      const x = e.target.closest('[data-num]');
-      if (!x || x.value === '' || isNaN(Number(x.value))) return; // 數字還沒打完
-      setNum(x.dataset.num, Number(x.value), false, x);
-    });
-    m.addEventListener('change', (e) => {
-      const x = e.target.closest('[data-num]');
-      if (x) setNum(x.dataset.num, Number(x.value) || CTD_PARAMS[x.dataset.num], false);
     });
     // 在選單裡打字時，不要讓網站把按鍵當成翻頁之類的快捷鍵
     for (const t of ['keydown', 'keyup', 'keypress']) m.addEventListener(t, (e) => e.stopPropagation());
