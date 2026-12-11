@@ -151,6 +151,9 @@ PAGE = '''<!DOCTYPE html>
   #nav .t { color: #fff; }
   .pg { position: relative; max-width: 900px; margin: 0 auto 6px; line-height: 0; }
   .pg > img.base { width: 100%; display: block; background: #444; }
+  /* 整頁顯示：每頁縮到剛好一個畫面高 */
+  body.fit .pg { max-width: min(900px, calc((100vh - var(--navh, 44px) - 6px) * var(--ar, .7))); }
+  #pages { cursor: pointer; }
   .ly { position: absolute; cursor: pointer; transition: opacity .12s; }
   .ly.off { opacity: 0; }
   .ly:hover { outline: 2px solid rgba(255, 120, 0, .7); }
@@ -171,7 +174,7 @@ PAGE = '''<!DOCTYPE html>
   <div id="nav"></div>
   <div id="pages"></div>
   <div id="end"></div>
-  <div id="bar"><span id="tip">點對話框：單獨切換原文／譯文　T：全部開關</span><button id="all">譯：開</button></div>
+  <div id="bar"><span id="tip">點畫面上半／下半：上一頁／下一頁　點對話框：切換原文　T：全部開關</span><button id="fit">整頁</button><button id="all">譯：開</button></div>
 </div>
 <script src="_書庫.js"></script>
 <script>
@@ -287,6 +290,57 @@ addEventListener('keydown', (ev) => {
   if ((ev.key === 't' || ev.key === 'T') && !ev.ctrlKey && !ev.metaKey && !ev.altKey) setAll(!on);
 });
 
+// ---------- 翻頁：點畫面上半到上一頁、下半到下一頁 ----------
+// 一頁比畫面高時，先把這一頁沒看到的部分捲出來，再到下一頁
+function navH() {
+  return $('nav').getBoundingClientRect().height;
+}
+function flip(dir) {
+  const top = navH(), bottom = innerHeight;
+  const pgs = [...document.querySelectorAll('.pg')];
+  if (!pgs.length) return;
+  const rects = pgs.map((p) => p.getBoundingClientRect());
+  // 目前這頁：畫面上方（導覽列下面）所在的那一頁
+  let i = rects.findIndex((r) => r.bottom > top + 4);
+  if (i < 0) i = pgs.length - 1;
+  const r = rects[i];
+  let y = null;  // 要把哪個位置捲到導覽列下面（相對於畫面）
+  if (dir > 0) {
+    if (r.bottom > bottom + 4) y = Math.min(top + (bottom - top) * 0.9, r.bottom - (bottom - top));
+    else if (i + 1 < pgs.length) y = rects[i + 1].top;
+    else return $('end').scrollIntoView();
+  } else {
+    if (r.top < top - 4) y = Math.max(top - (bottom - top) * 0.9, r.top);
+    else if (i > 0) {
+      const p = rects[i - 1];  // 上一頁：比畫面高就停在它的最後一段
+      y = p.height > bottom - top ? p.bottom - (bottom - top) : p.top;
+    } else y = r.top;
+  }
+  scrollBy(0, y - top);
+}
+$('pages').addEventListener('click', (ev) => {
+  if (ev.target.classList.contains('ly')) return;  // 點對話框是切換原文／譯文
+  flip(ev.clientY < (navH() + innerHeight) / 2 ? -1 : 1);
+});
+addEventListener('keydown', (ev) => {
+  if ($('reader').hidden || ev.target === $('q') || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+  if (ev.key === 'ArrowRight' || ev.key === 'PageDown' || ev.key === ' ' && !ev.shiftKey) { ev.preventDefault(); flip(1); }
+  else if (ev.key === 'ArrowLeft' || ev.key === 'PageUp' || ev.key === ' ' && ev.shiftKey) { ev.preventDefault(); flip(-1); }
+});
+// 整頁顯示（記住）
+function setFit(v) {
+  document.body.classList.toggle('fit', v);
+  $('fit').classList.toggle('off', !v);
+  localStorage.setItem('mt-fit', v ? '1' : '');
+  document.body.style.setProperty('--navh', navH() + 'px');
+}
+$('fit').addEventListener('click', () => {
+  const pg = [...document.querySelectorAll('.pg')].find((p) => p.getBoundingClientRect().bottom > navH() + 4);
+  setFit(!document.body.classList.contains('fit'));
+  if (pg) scrollBy(0, pg.getBoundingClientRect().top - navH());  // 切換後停在同一頁
+});
+setFit(!!localStorage.getItem('mt-fit'));
+
 async function openEpisode(e, keepScroll) {
   $('home').hidden = true;
   $('reader').hidden = false;
@@ -344,6 +398,7 @@ async function openEpisode(e, keepScroll) {
     img.loading = 'lazy';
     img.src = p.src;
     img.style.aspectRatio = p.w + ' / ' + p.h;
+    pg.style.setProperty('--ar', p.w / p.h);
     pg.appendChild(img);
     for (const l of p.layers) {
       const ly = document.createElement('img');
