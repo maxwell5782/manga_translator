@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         漫畫 AI 翻譯（Gemini）
 // @namespace    manga-ai-translate
-// @version      2.9.1
+// @version      2.9.2
 // @description  把漫畫圖片裡的日文翻成繁體中文，直接蓋在對話框上；也能把整話的圖依漫畫名稱存到電腦
 // @match        *://*/*
 // @updateURL    https://raw.githubusercontent.com/maxwell5782/manga_translator/main/manga-translate.user.js
@@ -17,10 +17,26 @@
 // @noframes
 // ==/UserScript==
 
+// 啟動出錯或卡住時，在畫面上顯示原因（手機上沒有主控台可以看）
+let mtStage = '開始';
+function mtShowError(msg) {
+  const d = document.createElement('div');
+  d.textContent = `漫畫翻譯腳本 ${typeof GM !== 'undefined' && GM.info ? GM.info.script.version : ''}（點一下關閉）：\n${msg}`;
+  d.style.cssText = 'position:fixed;left:8px;right:8px;bottom:8px;z-index:2147483647;background:#b00020;color:#fff;' +
+    'font:13px/1.4 -apple-system,sans-serif;padding:10px;border-radius:8px;white-space:pre-wrap;max-height:40vh;overflow:auto';
+  d.onclick = () => d.remove();
+  (document.body || document.documentElement).appendChild(d);
+}
+
 (async () => {
   'use strict';
   if (window.top !== window.self) return;
   if (document.getElementById('mt-ui')) return;
+  // 10 秒還沒畫出按鈕：顯示卡在哪一步
+  setTimeout(() => {
+    if (!document.getElementById('mt-ui')) mtShowError(`啟動卡住：10 秒還沒畫出按鈕，停在「${mtStage}」`);
+  }, 10000);
+  mtStage = '讀取設定（GM.getValue）';
 
   // ---------- 設定 ----------
   const DEFAULT_MODEL = 'gemini-flash-latest';
@@ -53,6 +69,7 @@
   const busy = new Set();
   const history = [];        // 前幾頁的譯文，讓 AI 記得角色名字和劇情
 
+  mtStage = '畫按鈕';
   // ---------- 樣式 ----------
   const style = document.createElement('style');
   style.textContent = `
@@ -2205,12 +2222,6 @@
   setBtn.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); if (!justDragged) openMenu(); });
   saveBtn.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); if (!justDragged) onSave(); });
 })().catch((e) => {
-  // 啟動時出錯（按鈕畫不出來）：在畫面上顯示錯誤，手機上沒有主控台也看得到
   console.error('[漫畫翻譯] 啟動失敗', e);
-  const d = document.createElement('div');
-  d.textContent = `漫畫翻譯腳本啟動失敗（點一下關閉）：\n${e && e.stack ? e.stack : e}`;
-  d.style.cssText = 'position:fixed;left:8px;right:8px;bottom:8px;z-index:2147483647;background:#b00020;color:#fff;' +
-    'font:13px/1.4 -apple-system,sans-serif;padding:10px;border-radius:8px;white-space:pre-wrap;max-height:40vh;overflow:auto';
-  d.onclick = () => d.remove();
-  (document.body || document.documentElement).appendChild(d);
+  mtShowError(`啟動失敗，停在「${mtStage}」：\n${e && e.stack ? e.stack : e}`);
 });
