@@ -100,14 +100,14 @@
 | 找字 | comic-text-detector | `tools/model/comictextdetector.pt.onnx`（95 MB） |
 | 認字（只有 Sakura 需要） | [manga-ocr](https://github.com/kha-white/manga-ocr)（CPU） | `tools/model/manga-ocr-base/`（424 MB） |
 | 翻譯（Claude） | Claude API（`anthropic` Python 套件），預設 `claude-opus-5-5` | 金鑰存在 `tools/claude_key.json`（不進 git） |
-| 翻譯（Sakura） | [Sakura-GalTransl-7B v3.7](https://huggingface.co/SakuraLLM/Sakura-GalTransl-7B-v3.7) Q6_K，用 llama.cpp（Vulkan）在顯示卡上跑；再用 OpenCC 轉成台灣繁體 | `tools/model/Sakura-Galtransl-7B-v3.7.gguf`（6.3 GB）、`tools/llama.cpp/` |
+| 翻譯（Sakura） | [Sakura-GalTransl-7B v3.7](https://huggingface.co/SakuraLLM/Sakura-GalTransl-7B-v3.7) IQ4_XS，用 llama.cpp（Vulkan）在顯示卡上跑；再用 OpenCC 轉成台灣繁體。8 GB 顯示卡放不下 Q6_K，會被擠到一般記憶體而變慢、偶爾卡住；沒有 IQ4_XS 才用 Q6_K | `tools/model/Sakura-Galtransl-7B-v3.7-IQ4_XS.gguf`（4.3 GB）、`tools/llama.cpp/` |
 | 嵌字 | Pillow，微軟正黑體 | — |
 
 Python 套件裝在 `tools/.venv`（約 1.3 GB）。模型、llama.cpp、`.venv` 都不進 git，刪掉這幾個資料夾就全部移除。
 
 ### 使用
 
-1. 雙擊 [`tools/translate_folder.bat`](tools/translate_folder.bat)，選一話的資料夾（例如 `D:\漫畫\葬送のフリーレン\12`）。第一次會跳出視窗要你貼上 Claude API 金鑰，存在 `tools/claude_key.json`；要換金鑰就刪掉這個檔案。
+1. 雙擊 [`tools/translate_folder.bat`](tools/translate_folder.bat)，選一話的資料夾（例如 `D:\漫畫\葬送のフリーレン\12`），或選整部漫畫的資料夾（例如 `D:\漫畫\葬送のフリーレン`）：底下每一話依序跑完，模型只載入一次，已經翻好的話會跳過，適合一次補翻新下載的話。第一次會跳出視窗要你貼上 Claude API 金鑰，存在 `tools/claude_key.json`；要換金鑰就刪掉這個檔案。
 2. 用瀏覽器打開書庫根目錄的 `看漫畫.html`（磁碟下第一層資料夾，例如漫畫放在 `E:\manga\某漫畫\第1話` 就是 `E:\manga\看漫畫.html`）。整個書庫只有這一個網頁，每次翻譯完會自動更新。
    - 首頁是書庫：依漫畫分組列出每一話（封面、頁數、翻譯日期），可以搜尋、照名稱或最近翻譯排序。
    - 點某一話就在同一頁讀，上方和最後有上一話／下一話／回書庫。顯示的是原圖，譯文是一塊一塊疊在對話框上的圖層。

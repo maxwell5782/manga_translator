@@ -7,7 +7,8 @@
 用法（雙擊 translate_folder.bat 最簡單）：
   tools/.venv/Scripts/python.exe tools/translate_folder.py [資料夾] [--engine claude|sakura] [--batch] [--step 步驟] [--redo] [--full]
 
-  資料夾    沒給就跳出視窗選
+  資料夾    沒給就跳出視窗選。可以選一話，也可以選漫畫的資料夾：底下每個子資料夾當一話依序跑，
+            模型只載入一次，已經做好的話會跳過
   --batch   （claude）用批次 API：半價，通常幾分鐘到一小時內全部翻好；各頁同時翻，沒有前幾頁的上下文
   --step    只做某幾步，用逗號分開：detect（找字）、ocr（認字，只有 sakura 需要）、translate（翻譯）、typeset（嵌字）。預設全部
   --redo    指定的步驟已經做過的頁也重做
@@ -33,6 +34,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from mtlocal import detect, ocr, translate, typeset, viewer  # noqa: E402
@@ -73,7 +75,7 @@ def translate_claude(files, pages, folder, save, redo, batch):
     from mtlocal import claude_tr
     todo = [f for f in files if f.name in pages and (redo or pages[f.name].get('translated') != 'claude')]
     if not todo:
-        return
+        return True, 0.0
     glossary = translate.load_glossary(folder, folder.parent)
     tr = claude_tr.ClaudeTranslator(f'{folder.parent.name} / {folder.name}', glossary)
     print(f'== 翻譯（Claude {tr.model}，{len(todo)} 張）' + (f'，術語表 {len(glossary)} 條' if glossary else ''))
@@ -98,6 +100,7 @@ def translate_claude(files, pages, folder, save, redo, batch):
 
     fatal = (anthropic.AuthenticationError, anthropic.PermissionDeniedError, anthropic.BadRequestError,
              anthropic.RateLimitError, anthropic.APIConnectionError)
+    ok = False
     try:
         if batch:
             res = tr.translate_batch([(str(i), imread(f), boxes_of(f)) for i, f in enumerate(todo)])
@@ -116,6 +119,7 @@ def translate_claude(files, pages, folder, save, redo, batch):
                     raise
                 except Exception as e:  # noqa: BLE001  這一頁的問題（例如拒答、回答被截斷）：跳過，繼續下一頁
                     print(f'    翻譯失敗：{e}')
+        ok = True
     except anthropic.AuthenticationError:
         print('Claude API 金鑰無效：刪掉 tools/claude_key.json 再執行一次會重新問')
     except anthropic.PermissionDeniedError as e:
@@ -126,7 +130,52 @@ def translate_claude(files, pages, folder, save, redo, batch):
         print('請求太頻繁，重試後還是被限制，等一下再執行（會從沒翻的頁接著翻）')
     except anthropic.APIConnectionError:
         print('連不上 Claude API，請檢查網路')
-    print(f'  這次翻譯約花 ${tr.spent:.3f}（估算）')
+    print(f'  這一話翻譯約花 ${tr.spent:.3f}（估算）')
+    return ok, tr.spent  # ok 是 False：金鑰、credits、網路這類問題，後面的話也會一樣失敗
+
+
+class Models:
+    """模型只在第一次用到時載入，一次跑好幾話時共用，不用每一話重新載入。"""
+
+    def __init__(self):
+        self._det = self._reader = self._server = None
+
+    def detector(self):
+        if self._det is None:
+            self._det = detect.Detector()
+        return self._det
+
+    def reader(self):
+        if self._reader is None:
+            print('  載入認字模型…')
+            self._reader = ocr.Reader()
+        return self._reader
+
+    def server(self):
+        if self._server is None:
+            self._server = translate.Server()
+        return self._server
+
+    def close(self):
+        if self._server:
+            self._server.close()
+            self._server = None
+
+    def restart_server(self):
+        self.close()
+        return self.server()
+
+
+def images_in(folder):
+    return sorted((p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in EXTS), key=natural_key)
+
+
+def episodes_of(folder):
+    """資料夾裡有圖：就是一話。沒有圖、底下的子資料夾有圖：選的是漫畫資料夾，每個子資料夾是一話。"""
+    if images_in(folder):
+        return [folder]
+    subs = [d for d in folder.iterdir() if d.is_dir() and d.name != OUT and not d.name.startswith(('_', '.'))]
+    return [d for d in sorted(subs, key=natural_key) if images_in(d)]
 
 
 def main():
@@ -151,9 +200,36 @@ def main():
     folder = Path(pos[0] if pos else ask_folder() or '')
     if not str(folder) or str(folder) == '.' or not folder.is_dir():
         sys.exit('沒有選資料夾')
-    files = sorted((p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in EXTS), key=natural_key)
-    if not files:
-        sys.exit(f'「{folder}」裡沒有圖片')
+    eps = episodes_of(folder)
+    if not eps:
+        sys.exit(f'「{folder}」和它的子資料夾裡都沒有圖片')
+    opts = {'steps': steps, 'engine': engine, 'redo': redo, 'batch': batch, 'full': full,
+            'explicit': '--step' in argv, 'single': len(eps) == 1 and eps[0] == folder}
+    if not opts['single']:
+        print(f'{folder}：{len(eps)} 話（{"、".join(e.name for e in eps)}），已經做好的步驟會跳過')
+    models = Models()
+    spent = 0.0
+    try:
+        for k, ep in enumerate(eps, 1):
+            if not opts['single']:
+                print(f'\n======== [{k}/{len(eps)}] {ep.name} ========')
+            ok, usd = run_episode(ep, opts, models)
+            spent += usd
+            if not ok:
+                print('翻譯出了問題，後面的話先不跑；解決後再執行一次會接著做')
+                break
+    finally:
+        models.close()
+    if engine == 'claude' and not opts['single'] and spent:
+        print(f'\n這次總共約花 ${spent:.3f}（估算）')
+
+
+def run_episode(folder, opts, models):
+    """跑一話。回傳 (能不能繼續跑下一話, 這一話 Claude 花了多少)。"""
+    steps, engine, redo, batch, full = opts['steps'], opts['engine'], opts['redo'], opts['batch'], opts['full']
+    files = images_in(folder)
+    changed = False
+    ok, usd = True, 0.0
 
     out = folder / OUT
     work = out / '_work'
@@ -170,8 +246,9 @@ def main():
     if 'detect' in steps:
         todo = [f for f in files if redo or f.name not in pages or not mask_of(f).exists()]
         if todo:
+            changed = True
             print(f'== 找字（{len(todo)} 張）')
-            det = detect.Detector()
+            det = models.detector()
             for k, f in enumerate(todo, 1):
                 img = imread(f)
                 boxes, mask = det.run(img)
@@ -181,11 +258,13 @@ def main():
                 print(f'  [{k}/{len(todo)}] {f.name}：{len(boxes)} 個框')
 
     if 'ocr' in steps:
-        todo = [f for f in files if f.name in pages and any(redo or 'ja' not in b for b in pages[f.name]['blocks'])]
+        todo = [f for f in files if f.name in pages and (redo or pages[f.name].get('translated') != 'claude')
+                and any(redo or 'ja' not in b for b in pages[f.name]['blocks'])]
         if todo:
-            print(f'== 認字（{len(todo)} 張，第一次要載入模型）')
+            changed = True
+            print(f'== 認字（{len(todo)} 張）')
             from PIL import Image
-            reader = ocr.Reader()
+            reader = models.reader()
             for k, f in enumerate(todo, 1):
                 img = Image.open(f).convert('RGB')
                 mask = imread(mask_of(f), cv2.IMREAD_GRAYSCALE) if mask_of(f).exists() else None
@@ -199,13 +278,19 @@ def main():
                 print(f'  [{k}/{len(todo)}] {f.name}：{n} 段（{time.time() - t:.1f} 秒）')
 
     if 'translate' in steps and engine == 'claude':
-        translate_claude(files, pages, folder, save, redo, batch)
+        before = sum(1 for p in pages.values() if p.get('translated') == 'claude')
+        ok, usd = translate_claude(files, pages, folder, save, redo, batch)
+        changed |= sum(1 for p in pages.values() if p.get('translated') == 'claude') != before
 
     if 'translate' in steps and engine == 'sakura':
         def need(b):
-            return b.get('ja') and ocr.has_japanese(b['ja']) and (redo or not b.get('zh'))
-        todo = [f for f in files if f.name in pages and any(need(b) for b in pages[f.name]['blocks'])]
+            return (b.get('ja') and ocr.has_japanese(b['ja']) and len(b['ja']) <= translate.MAX_LEN
+                    and (redo or not b.get('zh')))
+        # Claude 翻好的頁不要再用本地模型補翻（Claude 沒填的框多半是音效或不用翻的字）
+        todo = [f for f in files if f.name in pages and (redo or pages[f.name].get('translated') != 'claude')
+                and any(need(b) for b in pages[f.name]['blocks'])]
         if todo:
+            changed = True
             print(f'== 翻譯（{len(todo)} 張）')
             glossary = translate.load_glossary(folder, folder.parent)
             if glossary:
@@ -215,21 +300,33 @@ def main():
             first = files.index(todo[0])
             for f in files[:first][-3:]:
                 tr.history += [tr.t2s.convert(b['zh']) for b in pages.get(f.name, {}).get('blocks', []) if b.get('zh')]
-            server = translate.Server()
-            try:
-                for k, f in enumerate(todo, 1):
-                    blocks = [b for b in pages[f.name]['blocks'] if need(b)]
-                    t = time.time()
-                    for b, zh in zip(blocks, tr.translate([b['ja'] for b in blocks])):
-                        b['zh'] = zh
-                    save()
-                    print(f'  [{k}/{len(todo)}] {f.name}：{len(blocks)} 段（{time.time() - t:.1f} 秒）')
-                    for b in blocks:
-                        print(f'      {b["ja"]} → {b["zh"]}')
-            finally:
-                server.close()
+            models.server()  # 第一次才啟動，之後的話共用
+            for k, f in enumerate(todo, 1):
+                blocks = [b for b in pages[f.name]['blocks'] if need(b)]
+                t = time.time()
+                try:
+                    zhs = tr.translate([b['ja'] for b in blocks])
+                except requests.RequestException as e:
+                    # llama-server 卡住或掛了：重開再試一次，還是不行就跳過這頁（再執行一次會補翻）
+                    print(f'  [{k}/{len(todo)}] {f.name}：翻譯模型沒有回應（{type(e).__name__}），重新啟動再試一次…')
+                    models.restart_server()
+                    try:
+                        zhs = tr.translate([b['ja'] for b in blocks])
+                    except requests.RequestException as e2:
+                        print(f'    還是失敗（{type(e2).__name__}），先跳過這頁')
+                        continue
+                for b, zh in zip(blocks, zhs):
+                    b['zh'] = zh
+                save()
+                print(f'  [{k}/{len(todo)}] {f.name}：{len(blocks)} 段（{time.time() - t:.1f} 秒）')
+                for b in blocks:
+                    print(f'      {b["ja"]} → {b["zh"]}')
 
-    if 'typeset' in steps:
+    # 一次跑好幾話時，沒有變動、已經嵌好字的話不用重嵌（單獨選一話、或指定 --step typeset 就一律重嵌）
+    need_typeset = opts['single'] or opts['explicit'] or redo or changed or not (out / viewer.DATA).exists()
+    if 'typeset' in steps and not need_typeset:
+        print('沒有變動，已經嵌好字，跳過')
+    if 'typeset' in steps and need_typeset:
         # 每個對話框各存一塊透明圖（擦掉原文＋譯文），看漫畫網頁把它們疊在原圖上，可以整頁或單一對話框開關
         lay = out / 'layers'
         lay.mkdir(exist_ok=True)
@@ -271,6 +368,7 @@ def main():
         html = viewer.write(out, folder, files, pages)
         print(f'== 看漫畫：用瀏覽器打開「{html}」（書庫裡點這一話）')
     print(f'完成，結果在「{out}」')
+    return ok, usd
 
 
 if __name__ == '__main__':
