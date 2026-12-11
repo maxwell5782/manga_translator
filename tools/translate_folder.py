@@ -5,17 +5,23 @@
   sakura   全部在本地：manga-ocr 認字 + Sakura 模型翻譯，不用網路、不用錢
 
 用法（雙擊 translate_folder.bat 最簡單）：
-  tools/.venv/Scripts/python.exe tools/translate_folder.py [資料夾] [--engine claude|sakura] [--batch] [--step 步驟] [--redo]
+  tools/.venv/Scripts/python.exe tools/translate_folder.py [資料夾] [--engine claude|sakura] [--batch] [--step 步驟] [--redo] [--full]
 
   資料夾    沒給就跳出視窗選
   --batch   （claude）用批次 API：半價，通常幾分鐘到一小時內全部翻好；各頁同時翻，沒有前幾頁的上下文
   --step    只做某幾步，用逗號分開：detect（找字）、ocr（認字，只有 sakura 需要）、translate（翻譯）、typeset（嵌字）。預設全部
   --redo    指定的步驟已經做過的頁也重做
+  --full    另外存一份嵌好字的整張圖
+
+看漫畫：書庫根目錄（磁碟下第一層資料夾，例如 E:/manga）的「看漫畫.html」，列出所有翻好的話，點進去讀：
+原圖上疊譯文，點對話框單獨切換原文／譯文，T 或右下角按鈕整話開關。每次嵌字完會自動更新。
 
 結果都在「資料夾/翻譯/」：
+  _看漫畫.js       這一話給看漫畫網頁用的資料
+  layers/*.png     每個對話框一塊透明圖（擦掉原文＋譯文）
   pages.json       每頁的文字框、日文原文（ja）、譯文（zh）。可以直接改 zh，再用 --step typeset 重新嵌字
   _work/*.png      每頁的文字像素遮罩（嵌字時用來擦掉原文）
-  1.jpg、2.png…    嵌好字的圖，檔名跟原圖一樣（png 存 png，其他存 jpg）
+  1.jpg、2.png…    加 --full 才有：嵌好字的整張圖，檔名跟原圖一樣（png 存 png，其他存 jpg）
 
 術語表：在這一話或漫畫名稱的資料夾放「術語表.txt」，一行一個「日文->中文 #備註」，例如 フリーレン->芙莉蓮
 """
@@ -29,7 +35,7 @@ import cv2
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from mtlocal import detect, ocr, translate, typeset  # noqa: E402
+from mtlocal import detect, ocr, translate, typeset, viewer  # noqa: E402
 
 EXTS = {'.jpg', '.jpeg', '.png', '.webp', '.bmp'}
 OUT = '翻譯'
@@ -130,6 +136,7 @@ def main():
     argv = sys.argv[1:]
     redo = '--redo' in argv
     batch = '--batch' in argv
+    full = '--full' in argv
     engine = argv[argv.index('--engine') + 1] if '--engine' in argv else 'claude'
     if engine not in ('claude', 'sakura'):
         sys.exit(f'不認得的翻譯方式：{engine}（可以用 claude、sakura）')
@@ -223,6 +230,9 @@ def main():
                 server.close()
 
     if 'typeset' in steps:
+        # 每個對話框各存一塊透明圖（擦掉原文＋譯文），看漫畫網頁把它們疊在原圖上，可以整頁或單一對話框開關
+        lay = out / 'layers'
+        lay.mkdir(exist_ok=True)
         todo = [f for f in files if f.name in pages and any(b.get('zh') for b in pages[f.name]['blocks'])]
         if todo:
             print(f'== 嵌字（{len(todo)} 張）')
@@ -230,11 +240,36 @@ def main():
                 if not mask_of(f).exists():
                     print(f'  [{k}/{len(todo)}] {f.name}：沒有遮罩，先跑找字')
                     continue
+                for old in lay.glob(f'{f.stem}_*.png'):
+                    old.unlink()
                 img = imread(f)
-                res = typeset.typeset(img, imread(mask_of(f), cv2.IMREAD_GRAYSCALE), pages[f.name]['blocks'])
-                dst = out / (f.stem + ('.png' if f.suffix.lower() == '.png' else '.jpg'))
-                imwrite(dst, res)
-                print(f'  [{k}/{len(todo)}] {dst.name}')
+                page = pages[f.name]
+                page['layers'] = []
+                patches = typeset.layers(img, imread(mask_of(f), cv2.IMREAD_GRAYSCALE), page['blocks'])
+                for i, x, y, patch in patches:
+                    name = f'{f.stem}_{i}.png'
+                    patch.save(lay / name, optimize=True)
+                    page['layers'].append({'block': i, 'file': name, 'x': x, 'y': y, 'w': patch.width, 'h': patch.height})
+                save()
+                if full:  # 也要整張嵌好字的圖：把每一塊貼回原圖
+                    from PIL import Image
+                    pil = Image.open(f).convert('RGBA')
+                    for _, x, y, patch in patches:
+                        pil.alpha_composite(patch, (x, y))
+                    dst = out / (f.stem + ('.png' if f.suffix.lower() == '.png' else '.jpg'))
+                    pil.convert('RGB').save(dst, quality=92)
+                print(f'  [{k}/{len(todo)}] {f.name}：{len(patches)} 塊')
+        for f in files:  # 這次沒有譯文的頁：清掉舊的圖層
+            if f.name in pages and not any(b.get('zh') for b in pages[f.name]['blocks']):
+                pages[f.name].pop('layers', None)
+                for old in lay.glob(f'{f.stem}_*.png'):
+                    old.unlink()
+                if full:  # 整張圖也不要缺頁：原圖照放
+                    dst = out / (f.stem + ('.png' if f.suffix.lower() == '.png' else '.jpg'))
+                    imwrite(dst, imread(f))
+        save()
+        html = viewer.write(out, folder, files, pages)
+        print(f'== 看漫畫：用瀏覽器打開「{html}」（書庫裡點這一話）')
     print(f'完成，結果在「{out}」')
 
 
