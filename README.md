@@ -29,6 +29,21 @@
    - 以前用「新增腳本、貼上內容」裝的：打開上面的網址一次，Tampermonkey 會顯示「更新」，按下去就換成會自動更新的版本，金鑰和設定都會保留。
 3. 打開漫畫頁面，點右下角的「譯」。
 
+### 在哪些網站執行
+
+腳本只在名單裡的網站執行，其他網站（YouTube 等）完全不載入。目前的名單：
+
+- `zerosumonline.com`
+- `ganganonline.com`
+
+**要加網站**：在 GitHub 上編輯 [`manga-translate.user.js`](manga-translate.user.js) 開頭，照同樣格式多加一行，再把 `@version` 的最後一個數字加 1，存檔（commit）後 Edge 和 iPhone 會隨自動更新拿到新名單：
+
+```
+// @match        *://*.新網站.com/*
+```
+
+`*.` 開頭代表連子網域（例如 `www.`）也算。不要在 Tampermonkey 或 Userscripts 裡直接改腳本，下次自動更新會被蓋掉；只想在 Edge 上臨時加，可以用 Tampermonkey 這個腳本的「設定 → 使用者比對（User matches）」，這個設定更新後還會保留。
+
 ## 使用方式
 
 | 動作 | 效果 |

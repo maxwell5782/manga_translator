@@ -1,9 +1,11 @@
 // ==UserScript==
 // @name         漫畫 AI 翻譯（Gemini）
 // @namespace    manga-ai-translate
-// @version      3.0.2
+// @version      3.1.0
 // @description  把漫畫圖片裡的日文翻成繁體中文，直接蓋在對話框上；也能把整話的圖依漫畫名稱存到電腦
-// @match        *://*/*
+// ↓ 只在這些網站執行。要加網站：照同樣格式多加一行 @match（*. 開頭代表也包含子網域），再把上面的 @version 加 1
+// @match        *://*.zerosumonline.com/*
+// @match        *://*.ganganonline.com/*
 // @updateURL    https://raw.githubusercontent.com/maxwell5782/manga_translator/main/manga-translate.user.js
 // @downloadURL  https://raw.githubusercontent.com/maxwell5782/manga_translator/main/manga-translate.user.js
 // @grant        GM.xmlHttpRequest
@@ -16,9 +18,39 @@
 // @noframes
 // ==/UserScript==
 
+// 把自己寫好的一小段 HTML 放進元素。YouTube 這類開了 Trusted Types 的網站不准用 innerHTML，
+// 那時改用簡單的解析自己建元素（只支援這個腳本用到的寫法：標籤、雙引號屬性、文字）
+function mtSetHTML(el, html) {
+  try {
+    el.innerHTML = html;
+    return;
+  } catch (_) { /* 被 Trusted Types 擋下 */ }
+  el.textContent = '';
+  const stack = [el];
+  const re = /<\/([a-z0-9]+)\s*>|<([a-z0-9]+)((?:\s+[\w-]+="[^"]*")*)\s*>|([^<]+)/gi;
+  let m;
+  while ((m = re.exec(html))) {
+    const top = stack[stack.length - 1];
+    if (m[1]) {
+      if (stack.length > 1) stack.pop();
+    } else if (m[2]) {
+      const n = document.createElement(m[2]);
+      for (const a of m[3].matchAll(/([\w-]+)="([^"]*)"/g)) n.setAttribute(a[1], a[2]);
+      top.appendChild(n);
+      stack.push(n);
+    } else {
+      top.appendChild(document.createTextNode(m[4]));
+    }
+  }
+}
+
 // 啟動出錯或卡住時，在畫面上顯示原因（手機上沒有主控台可以看）
 let mtStage = '開始';
 function mtShowError(msg) {
+  // 頁面上沒有漫畫大圖（不是在看漫畫）：不打擾，只記在主控台
+  const hasManga = [...document.images].some((i) => Math.min(i.naturalWidth, i.naturalHeight) >= 250) ||
+    [...document.querySelectorAll('canvas')].some((c) => Math.min(c.width, c.height) >= 250);
+  if (!hasManga) return console.warn('[漫畫翻譯]', msg);
   const d = document.createElement('div');
   d.textContent = `漫畫翻譯腳本 ${typeof GM !== 'undefined' && GM.info ? GM.info.script.version : ''}（點一下關閉）：\n${msg}`;
   d.style.cssText = 'position:fixed;left:8px;right:8px;bottom:8px;z-index:2147483647;background:#b00020;color:#fff;' +
@@ -120,7 +152,7 @@ function mtShowError(msg) {
 
   const ui = document.createElement('div');
   ui.id = 'mt-ui';
-  ui.innerHTML = '<button id="mt-save" aria-label="把整話的圖存到電腦">存</button><button id="mt-box" aria-label="框出文字範圍">框</button><button id="mt-set" aria-label="設定">⚙︎</button><button id="mt-go" aria-label="翻譯">譯</button>';
+  mtSetHTML(ui, '<button id="mt-save" aria-label="把整話的圖存到電腦">存</button><button id="mt-box" aria-label="框出文字範圍">框</button><button id="mt-set" aria-label="設定">⚙︎</button><button id="mt-go" aria-label="翻譯">譯</button>');
   document.body.appendChild(ui);
   const goBtn = ui.querySelector('#mt-go');
   const saveBtn = ui.querySelector('#mt-save');
@@ -1233,7 +1265,7 @@ function mtShowError(msg) {
     if (document.getElementById('mt-menu')) return closeMenu();
     const m = document.createElement('div');
     m.id = 'mt-menu';
-    m.innerHTML = `
+    mtSetHTML(m, `
       <div class="mt-title">漫畫翻譯設定</div>
       <div class="mt-label">按鈕大小</div>
       <div class="mt-row">${SIZES.map(([n, v]) => `<button data-size="${v}" class="${v === uiScale ? 'mt-on' : ''}">${n}</button>`).join('')}</div>
@@ -1250,7 +1282,7 @@ function mtShowError(msg) {
       <div class="mt-row">${[['Gemini', 'gemini'], ['Claude', 'claude']].map(([n, v]) => `<button data-prov="${v}" class="${v === cfg.provider ? 'mt-on' : ''}">${n}</button>`).join('')}</div>
       <button data-act="key">${hasKey() ? '更換' : '設定'} ${cfg.provider === 'claude' ? 'Claude' : 'Gemini'} API 金鑰</button>
       <button data-act="model">更換模型（目前：${cfg.provider === 'claude' ? cfg.claudeModel : cfg.model}）</button>
-      <button data-act="close">關閉</button>`;
+      <button data-act="close">關閉</button>`);
     m.addEventListener('click', async (e) => {
       e.stopPropagation();
       const b = e.target.closest('button');
