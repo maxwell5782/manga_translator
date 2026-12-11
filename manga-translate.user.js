@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         漫畫 AI 翻譯（Gemini）
 // @namespace    manga-ai-translate
-// @version      2.7.0
-// @description  把漫畫圖片裡的日文翻成繁體中文，直接蓋在對話框上
+// @version      2.8.0
+// @description  把漫畫圖片裡的日文翻成繁體中文，直接蓋在對話框上；也能把整話的圖依漫畫名稱存到電腦
 // @match        *://*/*
 // @require      https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort.webgpu.min.js
 // @grant        GM.xmlHttpRequest
@@ -28,7 +28,10 @@
 
   // 手機、平板預設用規則找字（AI 模型 95 MB，太大）；電腦預設用 AI 模型
   const IS_MOBILE = /iPhone|iPad|iPod|Android|Mobile/i.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+  // 電腦上的 Chrome、Edge 可以直接寫進選好的資料夾；其他瀏覽器改成打包 zip 下載
+  const CAN_PICK_DIR = typeof window.showDirectoryPicker === 'function' && !IS_MOBILE;
   const cfg = {
+    saveMode: CAN_PICK_DIR ? await GM.getValue('saveMode', 'folder') : 'zip', // 「存」：'folder'（存到資料夾）或 'zip'
     apiKey: await GM.getValue('apiKey', ''),
     model: await GM.getValue('model', DEFAULT_MODEL),
     scope: await GM.getValue('scope', 'follow'), // 翻譯範圍：'follow'（跟著捲動）、'all'（整話）、'screen'（畫面上的頁）
@@ -70,7 +73,8 @@
     .mt-fill{position:absolute;box-sizing:border-box;border:1.5px dashed rgba(0,110,255,.9);background:rgba(0,110,255,.08)}
     .mt-num{position:absolute;left:-2px;top:-2px;transform:translate(-35%,-35%);background:rgb(220,0,0);color:#fff;
       font:700 12px/1 -apple-system,sans-serif;padding:2px 4px;border-radius:4px}
-    #mt-ui #mt-set,#mt-ui #mt-box{width:calc(34px*var(--mt-s,1));height:calc(34px*var(--mt-s,1));font-size:calc(16px*var(--mt-s,1));opacity:.8}
+    #mt-ui #mt-save.mt-on{background:rgba(30,140,70,.9);opacity:1}
+    #mt-ui #mt-set,#mt-ui #mt-box,#mt-ui #mt-save{width:calc(34px*var(--mt-s,1));height:calc(34px*var(--mt-s,1));font-size:calc(16px*var(--mt-s,1));opacity:.8}
     #mt-ui #mt-go.mt-busy{background:rgba(40,90,200,.9)}
     #mt-ui #mt-go.mt-auto{background:rgba(30,140,70,.9)}
     #mt-menu{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);z-index:2147483647;width:min(300px,86vw);
@@ -100,9 +104,10 @@
 
   const ui = document.createElement('div');
   ui.id = 'mt-ui';
-  ui.innerHTML = '<button id="mt-box" aria-label="框出文字範圍">框</button><button id="mt-set" aria-label="設定">⚙︎</button><button id="mt-go" aria-label="翻譯">譯</button>';
+  ui.innerHTML = '<button id="mt-save" aria-label="把整話的圖存到電腦">存</button><button id="mt-box" aria-label="框出文字範圍">框</button><button id="mt-set" aria-label="設定">⚙︎</button><button id="mt-go" aria-label="翻譯">譯</button>';
   document.body.appendChild(ui);
   const goBtn = ui.querySelector('#mt-go');
+  const saveBtn = ui.querySelector('#mt-save');
   const setBtn = ui.querySelector('#mt-set');
   const boxBtn = ui.querySelector('#mt-box');
 
@@ -1339,7 +1344,7 @@
   try { uiPos = JSON.parse(await GM.getValue('uiPos', '') || 'null'); } catch (_) { uiPos = null; }
 
   function uiSize() {
-    return { w: 52 * uiScale, h: (52 + (34 + 8) * 2) * uiScale };
+    return { w: 52 * uiScale, h: (52 + (34 + 8) * 3) * uiScale };
   }
   function applyUi() {
     ui.style.setProperty('--mt-s', uiScale);
@@ -1413,6 +1418,9 @@
       ${numRow('ctdNms')}
       <div class="mt-label">AI 找字：連在一起的對話框被框成一塊時</div>
       <div class="mt-row">${[['拆開', 'on'], ['不拆', 'off']].map(([n, v]) => `<button data-split="${v}" class="${(v === 'on') === cfg.ctdSplit ? 'mt-on' : ''}">${n}</button>`).join('')}</div>
+      <div class="mt-label">存圖：「存」把整話的圖存到「漫畫名稱／第幾話」資料夾</div>
+      ${CAN_PICK_DIR ? `<div class="mt-row">${[['存到資料夾', 'folder'], ['打包 zip', 'zip']].map(([n, v]) => `<button data-save="${v}" class="${v === cfg.saveMode ? 'mt-on' : ''}">${n}</button>`).join('')}</div>
+      <button data-act="savedir">更換存檔資料夾</button>` : '<div class="mt-label">這個瀏覽器會打包成 zip 下載，解壓縮後就是分好的資料夾</div>'}
       <div class="mt-label">翻譯</div>
       <button data-act="key">${cfg.apiKey ? '更換' : '設定'} API 金鑰</button>
       <button data-act="model">更換模型（目前：${cfg.model}）</button>
@@ -1449,6 +1457,12 @@
         refreshBoxes();
         return;
       }
+      if (b.dataset.save) {
+        cfg.saveMode = b.dataset.save;
+        await GM.setValue('saveMode', cfg.saveMode);
+        m.querySelectorAll('[data-save]').forEach((x) => x.classList.toggle('mt-on', x === b));
+        return;
+      }
       if (b.dataset.reset) {
         setNum(b.dataset.reset, CTD_PARAMS[b.dataset.reset], true);
         return;
@@ -1461,6 +1475,16 @@
         applyUi();
       } else if (act === 'key') await askKey();
       else if (act === 'model') await askModel();
+      else if (act === 'savedir') {
+        try {
+          const h = await pickDir();
+          cfg.saveMode = 'folder';
+          await GM.setValue('saveMode', 'folder');
+          toast(`之後存到「${h.name}」資料夾`);
+        } catch (err) {
+          if (err.name !== 'AbortError') toast(`不能用這個資料夾：${err.message || err}`, 6000);
+        }
+      }
     });
     // 數字設定：拖滑桿或輸入數字，停下來 0.4 秒後存檔並重新框
     const numTimers = {}; // 每個設定各自一個計時器，連續改兩個設定時都會存到
@@ -1608,6 +1632,288 @@
     throw new Error('圖片載入不了');
   }
 
+  // ---------- 存圖：把這一話的圖存到電腦，依漫畫名稱分資料夾 ----------
+  // 從網頁標題猜「漫畫名稱」和「第幾話」，存之前讓使用者確認、修改
+  const TITLE_SEP = /\s*[|｜]\s*|\s+[-–—»]\s+/;
+  const CHAPTER_RE = /第\s*[0-9０-９.一二三四五六七八九十百千零〇]+\s*[話话回章卷集部]|[0-9０-９]+(?:\.[0-9]+)?\s*[話话화]|\b(?:chapter|chap|ch|episode|ep|vol)\.?\s*[0-9]+(?:\.[0-9]+)?|#\s*[0-9]+/i;
+  function cleanName(s) {
+    // Windows 資料夾名稱不能用的字元換成空白
+    return (s || '').replace(/[\\/:*?"<>|\u0000-\u001f]/g, ' ').replace(/\s+/g, ' ').trim().replace(/^[.\s]+|[.\s]+$/g, '').slice(0, 80);
+  }
+  function guessNames() {
+    const titles = [
+      document.querySelector('meta[property="og:title"]')?.content,
+      document.title,
+      document.querySelector('h1')?.textContent,
+    ].filter(Boolean).map((s) => s.replace(/\s+/g, ' ').trim()).filter(Boolean);
+    for (const t of titles) {
+      const parts = t.split(TITLE_SEP).map((s) => s.trim()).filter(Boolean);
+      for (let i = 0; i < parts.length; i++) {
+        const m = parts[i].match(CHAPTER_RE);
+        if (!m) continue;
+        // 「漫畫名 第3話」、「漫畫名 - 第3話」、「第3話 - 漫畫名」
+        let manga = parts[i].slice(0, m.index).replace(/[\s\-–—:：,、・【「『(（[]+$/, '');
+        if (!manga && i > 0) manga = parts[i - 1];
+        if (!manga && i + 1 < parts.length) manga = parts[i + 1];
+        if (cleanName(manga)) return { manga: cleanName(manga), chapter: cleanName(m[0]) };
+      }
+    }
+    // 標題看不出第幾話：漫畫名用標題第一段，話名用網址最後一段
+    const seg = decodeURIComponent(location.pathname.split('/').filter(Boolean).pop() || '').replace(/\.\w+$/, '');
+    return {
+      manga: cleanName((titles[0] || '').split(TITLE_SEP)[0]) || location.hostname,
+      chapter: cleanName(seg) || new Date().toISOString().slice(0, 10),
+    };
+  }
+  // 話名裡的數字：「第12話」→ 12、「第十二話」→ 12、「Chapter 3.5」→ 3.5；沒有數字就用整個話名
+  const CN_DIGIT = { 零: 0, 〇: 0, 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
+  const CN_UNIT = { 十: 10, 百: 100, 千: 1000 };
+  function chapterNum(name) {
+    const s = (name || '').replace(/[０-９]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0));
+    const m = s.match(/[0-9]+(?:\.[0-9]+)?/);
+    if (m) return m[0].replace(/^0+(?=\d)/, '');
+    const cn = s.match(/[零〇一二三四五六七八九十百千]+/);
+    if (cn) {
+      let total = 0, cur = 0;
+      for (const ch of cn[0]) {
+        if (ch in CN_DIGIT) cur = CN_DIGIT[ch];
+        else { total += (cur || 1) * CN_UNIT[ch]; cur = 0; }
+      }
+      return String(total + cur);
+    }
+    return name || '';
+  }
+  // 問要存到哪個資料夾；改過的漫畫名稱會記住，下一話自動套用
+  async function askSavePath() {
+    const g = guessNames();
+    let memo = {};
+    try { memo = JSON.parse(await GM.getValue('saveNames', '{}')) || {}; } catch (_) { memo = {}; }
+    const manga = memo[g.manga] || g.manga;
+    const ans = prompt('存到哪個資料夾？\n格式：漫畫名稱/第幾話\n（改過的漫畫名稱會記住，下一話自動套用）', `${manga}/${g.chapter}`);
+    if (ans == null) return null;
+    const segs = ans.split(/[\\/]/).map(cleanName).filter(Boolean);
+    if (!segs.length) return null;
+    if (segs.length >= 2 && segs[0] !== manga) {
+      if (segs[0] === g.manga) delete memo[g.manga];
+      else memo[g.manga] = segs[0];
+      await GM.setValue('saveNames', JSON.stringify(memo));
+    }
+    return segs;
+  }
+
+  // 讀出一頁的原始圖檔（不縮小、不重新壓縮）
+  const IMG_EXT = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif', 'image/avif': 'avif', 'image/bmp': 'bmp' };
+  function bigReady(el) {
+    return isReady(el) && Math.max(el.naturalWidth || el.width, el.naturalHeight || el.height) >= MIN_SIDE;
+  }
+  function canvasBlob(source, w, h) {
+    return new Promise((resolve, reject) => {
+      const fail = () => reject(new Error('這張圖受網站保護，無法讀取'));
+      try {
+        let c = source;
+        if (source.tagName !== 'CANVAS') {
+          c = document.createElement('canvas');
+          c.width = w;
+          c.height = h;
+          c.getContext('2d').drawImage(source, 0, 0);
+        }
+        c.toBlob((b) => (b ? resolve(b) : fail()), 'image/png');
+      } catch (_) { fail(); }
+    });
+  }
+  async function pageBlob(el) {
+    if (el.tagName !== 'IMG') {
+      if (!bigReady(el)) await ensureLoaded(el);
+      return canvasBlob(el);
+    }
+    // 還沒載入但知道真正網址（data-src）的圖，直接下載，不用等它在頁面上載入
+    let url = bigReady(el) ? srcOf(el) : lazySrc(el);
+    if (!url) {
+      await ensureLoaded(el);
+      url = srcOf(el);
+    }
+    try {
+      const b = /^(blob|data):/.test(url) ? await (await fetch(url)).blob() : await gmFetchBlob(new URL(url, location.href).href);
+      if (!b.size || /^text\//.test(b.type)) throw new Error('不是圖片');
+      return b;
+    } catch (_) {
+      // 下載不到（例如 blob: 網址已經失效）：從頁面上已經顯示的圖讀出來
+      if (!bigReady(el)) await ensureLoaded(el);
+      return canvasBlob(el, el.naturalWidth, el.naturalHeight);
+    }
+  }
+  function extOf(blob, el) {
+    if (IMG_EXT[blob.type]) return IMG_EXT[blob.type];
+    const m = (srcOf(el) || lazySrc(el) || '').match(/\.(jpe?g|png|webp|gif|avif|bmp)(?:$|[?#])/i);
+    return m ? m[1].toLowerCase().replace('jpeg', 'jpg') : 'jpg';
+  }
+
+  // 不壓縮的 zip（圖片本來就壓縮過了）；檔名標成 UTF-8，中文資料夾名解壓縮後不會變亂碼
+  const CRC_TABLE = (() => {
+    const t = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      t[n] = c >>> 0;
+    }
+    return t;
+  })();
+  function crc32(u8) {
+    let c = 0xffffffff;
+    for (let i = 0; i < u8.length; i++) c = CRC_TABLE[(c ^ u8[i]) & 0xff] ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+  }
+  function makeZip(files) { // files: [{ name: '漫畫/第1話/001.jpg', data: Uint8Array }]
+    const enc = new TextEncoder();
+    const d = new Date();
+    const time = (d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1);
+    const date = ((d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate();
+    const body = [], central = [];
+    let offset = 0;
+    for (const f of files) {
+      const name = enc.encode(f.name), crc = crc32(f.data), size = f.data.length;
+      const h = new DataView(new ArrayBuffer(30));
+      h.setUint32(0, 0x04034b50, true);
+      h.setUint16(4, 20, true);
+      h.setUint16(6, 0x0800, true); // UTF-8 檔名
+      h.setUint16(10, time, true);
+      h.setUint16(12, date, true);
+      h.setUint32(14, crc, true);
+      h.setUint32(18, size, true);
+      h.setUint32(22, size, true);
+      h.setUint16(26, name.length, true);
+      body.push(h, name, f.data);
+      const c = new DataView(new ArrayBuffer(46));
+      c.setUint32(0, 0x02014b50, true);
+      c.setUint16(4, 20, true);
+      c.setUint16(6, 20, true);
+      c.setUint16(8, 0x0800, true);
+      c.setUint16(12, time, true);
+      c.setUint16(14, date, true);
+      c.setUint32(16, crc, true);
+      c.setUint32(20, size, true);
+      c.setUint32(24, size, true);
+      c.setUint16(28, name.length, true);
+      c.setUint32(42, offset, true);
+      central.push(c, name);
+      offset += 30 + name.length + size;
+    }
+    const cdSize = central.reduce((s, p) => s + p.byteLength, 0);
+    const e = new DataView(new ArrayBuffer(22));
+    e.setUint32(0, 0x06054b50, true);
+    e.setUint16(8, files.length, true);
+    e.setUint16(10, files.length, true);
+    e.setUint32(12, cdSize, true);
+    e.setUint32(16, offset, true);
+    return new Blob([...body, ...central, e], { type: 'application/zip' });
+  }
+  function downloadBlob(blob, name) {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+  }
+
+  // 選好的存檔資料夾記在這個網站的 IndexedDB（GM 儲存空間存不了資料夾）
+  function idbKv(mode, fn) {
+    return new Promise((resolve, reject) => {
+      const r = indexedDB.open('mt-save', 1);
+      r.onupgradeneeded = () => r.result.createObjectStore('kv');
+      r.onerror = () => reject(r.error);
+      r.onsuccess = () => {
+        const db = r.result;
+        const tx = db.transaction('kv', mode);
+        const q = fn(tx.objectStore('kv'));
+        tx.oncomplete = () => { db.close(); resolve(q.result); };
+        tx.onerror = () => { db.close(); reject(tx.error); };
+      };
+    });
+  }
+  async function pickDir() {
+    const h = await window.showDirectoryPicker({ id: 'mt-save', mode: 'readwrite' });
+    await idbKv('readwrite', (s) => s.put(h, 'dir'));
+    return h;
+  }
+  async function saveDir() {
+    const h = await idbKv('readonly', (s) => s.get('dir')).catch(() => null);
+    if (!h) return pickDir();
+    // 瀏覽器重開後要再允許一次寫入
+    if (h.queryPermission && (await h.queryPermission({ mode: 'readwrite' })) !== 'granted'
+      && (await h.requestPermission({ mode: 'readwrite' })) !== 'granted') throw new Error('沒有寫入資料夾的權限');
+    return h;
+  }
+
+  const saving = { on: false, stop: false };
+  async function onSave() {
+    if (saving.on) {
+      saving.stop = true;
+      toast('停止存圖…', 2000);
+      return;
+    }
+    const pages = allPages(false);
+    if (!pages.length) return toast('畫面上找不到漫畫圖片');
+    // 先處理資料夾權限：要在按下按鈕後幾秒內問，不然瀏覽器不讓問
+    let root = null;
+    if (cfg.saveMode === 'folder') {
+      try {
+        root = await saveDir();
+      } catch (e) {
+        if (e.name === 'AbortError') return; // 選資料夾時按了取消
+        return toast(e.name === 'SecurityError' ? '請再按一次「存」選資料夾' : `不能存到資料夾：${e.message || e}`, 6000);
+      }
+    }
+    const path = await askSavePath();
+    if (!path) return;
+
+    saving.on = true;
+    saving.stop = false;
+    saveBtn.classList.add('mt-on');
+    const pad = Math.max(2, String(pages.length).length);
+    const chap = chapterNum(path.length > 1 ? path[path.length - 1] : '');
+    const files = [];
+    let done = 0, failed = 0;
+    try {
+      let dir = root;
+      if (root) for (const p of path) dir = await dir.getDirectoryHandle(p, { create: true });
+      let next = 0;
+      const worker = async () => {
+        while (next < pages.length && !saving.stop) {
+          const i = next++;
+          try {
+            const blob = await pageBlob(pages[i]);
+            // 檔名＝話數-頁數（第1話第1頁 → 1-01.jpg），檔案混在一起也分得出來
+            const name = `${chap ? chap + '-' : ''}${String(i + 1).padStart(pad, '0')}.${extOf(blob, pages[i])}`;
+            if (dir) {
+              const w = await (await dir.getFileHandle(name, { create: true })).createWritable();
+              await w.write(blob);
+              await w.close();
+            } else {
+              files[i] = { name: [...path, name].join('/'), data: new Uint8Array(await blob.arrayBuffer()) };
+            }
+          } catch (e) {
+            failed++;
+            console.warn('[漫畫翻譯] 第', i + 1, '頁存不了：', e);
+          }
+          done++;
+          toast(`存圖 ${done}/${pages.length}${failed ? `（${failed} 頁失敗）` : ''}\n再按一次「存」停止`, 60000);
+        }
+      };
+      await Promise.all([worker(), worker(), worker()]);
+      const ok = done - failed;
+      if (!dir && ok) downloadBlob(makeZip(files.filter(Boolean)), `${path.join(' - ')}.zip`);
+      const where = dir ? `「${[root.name, ...path].join('/')}」` : `「${path.join(' - ')}.zip」`;
+      toast(`${saving.stop ? '已停止，' : ''}存了 ${ok} 頁到${where}${failed ? `\n${failed} 頁失敗（可能受網站保護）` : ''}`, 6000);
+    } catch (e) {
+      toast(`存圖失敗：${e.message || e}${root ? '\n可以在 ⚙︎ 更換存檔資料夾' : ''}`, 8000);
+    } finally {
+      saving.on = false;
+      saveBtn.classList.remove('mt-on');
+    }
+  }
+
   // ---------- 排隊翻譯（整話、跟著捲動） ----------
   // follow：跟著捲動模式開著時，畫面上和下面一個畫面內的頁會自動加進來
   const batch = { list: [], total: 0, done: 0, failed: 0, running: 0, follow: false, stopped: false, skip: new Set() };
@@ -1728,4 +2034,5 @@
   goBtn.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); if (!justDragged) onGo(); });
   boxBtn.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); if (!justDragged) onBox(); });
   setBtn.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); if (!justDragged) openMenu(); });
+  saveBtn.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); if (!justDragged) onSave(); });
 })();
