@@ -38,12 +38,60 @@ ITEM = {
     'required': ['id', 'box_2d', 'original', 'text'],
     'additionalProperties': False,
 }
-PAGE_SCHEMA = {
+TERM = {
     'type': 'object',
-    'properties': {'items': {'type': 'array', 'items': ITEM}},
-    'required': ['items'],
+    'properties': {
+        'ja': {'type': 'string'},
+        'zh': {'type': 'string'},
+        'kind': {'type': 'string'},
+    },
+    'required': ['ja', 'zh', 'kind'],
     'additionalProperties': False,
 }
+PAGE_SCHEMA = {
+    'type': 'object',
+    'properties': {'items': {'type': 'array', 'items': ITEM}, 'terms': {'type': 'array', 'items': TERM}},
+    'required': ['items', 'terms'],
+    'additionalProperties': False,
+}
+TERMS_SCHEMA = {
+    'type': 'object',
+    'properties': {'terms': {'type': 'array', 'items': TERM}},
+    'required': ['terms'],
+    'additionalProperties': False,
+}
+TERMS_RULE = ('terms: every proper noun on this page: character names (full names, given names, nicknames and '
+              'forms of address that work as names), place names, organization names, and special terms of this '
+              "story (powers, creatures, titles). For each give ja (as written), zh (the Chinese you used) and kind "
+              "(one of 人名, 地名, 組織, 用語). Do not list ordinary words or sound effects. If a term is in the "
+              'glossary, use the glossary translation exactly.')
+
+# ---------- 自動術語表 ----------
+GLOSSARY = '術語表.txt'
+AUTO_MARK = '# ---- 以下是 Claude 翻譯時自動加的，可以直接改譯法或刪掉；改了之後都會照新的翻 ----'
+
+
+def term_key(line):
+    return line.split('->', 1)[0].strip()
+
+
+def add_terms(path, terms, known):
+    """把還沒有的名詞加到術語表檔案的自動區塊。known：已經有的日文（會一起更新）。回傳新加的行。"""
+    new = []
+    for t in terms:
+        ja, zh = (t.get('ja') or '').strip(), (t.get('zh') or '').strip()
+        if not ja or not zh or ja in known or '->' in ja or any(ch in KANA for ch in zh) or len(ja) > 20:
+            continue
+        known.add(ja)
+        kind = (t.get('kind') or '').strip()
+        new.append(f'{ja}->{zh}' + (f' #{kind}' if kind else ''))
+    if new:
+        old = path.read_text(encoding='utf-8-sig') if path.exists() else (
+            '# 術語表：一行一個「日文->中文 #備註」，翻譯時名字一律照這裡翻\n')
+        if AUTO_MARK not in old:
+            old = old.rstrip('\n') + '\n\n' + AUTO_MARK + '\n'
+        path.write_text(old.rstrip('\n') + '\n' + '\n'.join(new) + '\n', encoding='utf-8')
+    return new
 LINES_SCHEMA = {
     'type': 'object',
     'properties': {'lines': {'type': 'array', 'items': {'type': 'string'}}},
@@ -122,6 +170,7 @@ def build_prompt(title, history, glossary):
         'The translation must be entirely Traditional Chinese with no Japanese kana at all (e.g. translate えっ as 咦, あら as 哎呀).',
         'Only translate sound effects if they are large and important to the story; keep those very short.',
         'List the items in Japanese reading order (right to left, top to bottom).',
+        TERMS_RULE,
         f'Series / chapter (from the folder names): {title}',
     ]
     if glossary:
@@ -132,7 +181,7 @@ def build_prompt(title, history, glossary):
 
 
 class ClaudeTranslator:
-    def __init__(self, title, glossary=(), log=print):
+    def __init__(self, title, glossary=(), log=print, glossary_file=None):
         import anthropic
         key = get_key()
         if not key:
@@ -142,6 +191,8 @@ class ClaudeTranslator:
         self.model = load_settings().get('model') or DEFAULT_MODEL
         self.title = title
         self.glossary = list(glossary)
+        self.glossary_file = glossary_file
+        self.known = {term_key(g) for g in self.glossary}
         self.history = []
         self.log = log
         self.spent = 0.0
@@ -174,7 +225,16 @@ class ClaudeTranslator:
         if msg.stop_reason == 'max_tokens':
             raise RuntimeError('回答太長被截斷')
         text = next((b.text for b in msg.content if b.type == 'text'), '')
-        return json.loads(text)['items']
+        data = json.loads(text)
+        return data['items'], data.get('terms', [])
+
+    def learn(self, terms):
+        """這頁出現的新名詞：存進術語表檔案，後面的頁也照這個翻。回傳新加的行。"""
+        if not self.glossary_file:
+            return []
+        new = add_terms(self.glossary_file, terms, self.known)
+        self.glossary += new
+        return new
 
     def _create(self, **kw):
         # 遇到安全拒答時，伺服器自動換別的模型重跑（只有即時呼叫能用，批次不行）
@@ -207,7 +267,8 @@ class ClaudeTranslator:
     def translate_page(self, img, boxes):
         """即時翻一頁。回傳 (items, 美金)。"""
         msg = self._create(**self.params(marked_jpeg(img, boxes)))
-        items = self.parse(msg)
+        items, terms = self.parse(msg)
+        self.new_terms = self.learn(terms)
         usd = self.cost(msg.usage) + self.fix_kana(items)
         self.spent += usd
         self.history.append(' / '.join(i['text'] for i in items))
@@ -233,7 +294,8 @@ class ClaudeTranslator:
         for r in self.client.messages.batches.results(batch.id):
             if r.result.type == 'succeeded':
                 try:
-                    items = self.parse(r.result.message)
+                    items, terms = self.parse(r.result.message)
+                    self.learn(terms)
                     usd = self.cost(r.result.message.usage, batch=True) + self.fix_kana(items)
                     self.spent += usd
                     out[r.custom_id] = (items, usd)
@@ -242,6 +304,28 @@ class ClaudeTranslator:
             else:
                 out[r.custom_id] = RuntimeError(f'批次結果：{r.result.type}')
         return out
+
+
+def extract_terms(client, model, title, lines, glossary):
+    """從已經翻好的「日文 → 譯文」整理出名詞和最常用的譯法（建立初始術語表用）。回傳 (terms, usage)。"""
+    prompt = '\n'.join([
+        f'These are lines from the manga "{title}" with the Traditional Chinese (Taiwan) translations already made, in reading order.',
+        'Build a glossary of the proper nouns: character names (full names, given names, nicknames and forms of address '
+        'that work as names), place names, organization names, and special terms of this story (powers, creatures, titles).',
+        'The same name was sometimes translated in different ways. For each term choose the one translation that should be '
+        'used from now on: the most frequent one, unless another is clearly more correct.',
+        'For each term give ja (as written in Japanese), zh (the chosen translation) and kind (one of 人名, 地名, 組織, 用語).',
+        'Do not list ordinary words or sound effects.',
+        ('Terms already in the glossary (keep these, do not list them again):\n' + '\n'.join(glossary)) if glossary else '',
+        'Lines (Japanese => Chinese):',
+        '\n'.join(lines),
+    ])
+    msg = client.beta.messages.create(
+        betas=[FALLBACK_BETA], fallbacks='default', model=model, max_tokens=16000,
+        output_config={'effort': 'low', 'format': {'type': 'json_schema', 'schema': TERMS_SCHEMA}},
+        messages=[{'role': 'user', 'content': prompt}])
+    text = next((b.text for b in msg.content if b.type == 'text'), '{}')
+    return json.loads(text).get('terms', []), msg.usage
 
 
 def apply_items(page, items):

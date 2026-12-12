@@ -6,6 +6,7 @@
 
 用法（雙擊 translate_folder.bat 最簡單）：
   tools/.venv/Scripts/python.exe tools/translate_folder.py [資料夾] [--engine claude|sakura] [--batch] [--step 步驟] [--redo] [--full]
+  tools/.venv/Scripts/python.exe tools/translate_folder.py 漫畫資料夾 --glossary
 
   資料夾    沒給就跳出視窗選。可以選一話，也可以選漫畫的資料夾：底下每個子資料夾當一話依序跑，
             模型只載入一次，已經做好的話會跳過
@@ -13,6 +14,7 @@
   --step    只做某幾步，用逗號分開：detect（找字）、ocr（認字，只有 sakura 需要）、translate（翻譯）、typeset（嵌字）。預設全部
   --redo    指定的步驟已經做過的頁也重做
   --full    另外存一份嵌好字的整張圖
+  --glossary  不翻譯，只從這部漫畫已經用 Claude 翻好的話整理出術語表（只送文字，很便宜）
 
 看漫畫：書庫根目錄（磁碟下第一層資料夾，例如 E:/manga）的「看漫畫.html」，列出所有翻好的話，點進去讀：
 原圖上疊譯文，點畫面上半／下半翻到上一頁／下一頁，點對話框單獨切換原文／譯文，T 或右下角按鈕整話開關；兩種翻譯都有的話，上方可以切換看哪一種。
@@ -28,7 +30,9 @@
     1.jpg、2.png…      加 --full 才有：嵌好字的整張圖，檔名跟原圖一樣（png 存 png，其他存 jpg）
   舊版放在「翻譯/」的結果，第一次執行時會依每頁是誰翻的自動分過去（原本的 pages.json 備份在 _work/pages.old.json）
 
-術語表：在這一話或漫畫名稱的資料夾放「術語表.txt」，一行一個「日文->中文 #備註」，例如 フリーレン->芙莉蓮
+術語表：Claude 翻譯時會把每頁出現的人名、地名、專有名詞和譯法自動加進漫畫名稱資料夾的「術語表.txt」，
+之後每一頁、每一話都照它翻，名字才會前後一致；譯法不喜歡就直接改那一行，之後都照改過的翻。
+也可以自己在這一話或漫畫名稱的資料夾放「術語表.txt」，一行一個「日文->中文 #備註」，例如 フリーレン->芙莉蓮
 """
 import json
 import re
@@ -75,14 +79,52 @@ def ask_folder():
     return d
 
 
+def series_of(folder):
+    """漫畫名稱的資料夾（自動術語表放這裡）：書庫根目錄下第一層；一話直接放在根目錄下就是它自己。"""
+    root = viewer.library_root(folder)
+    rel = folder.relative_to(root).parts
+    return root / rel[0] if rel else folder
+
+
+def build_glossary(folder):
+    """從這部漫畫已經用 Claude 翻好的話，整理出初始術語表（只送文字）。"""
+    from mtlocal import claude_tr
+    import anthropic
+    series = series_of(folder)
+    lines = []
+    for ep in episodes_of(series):
+        P = load_json(ep / OUT / 'claude' / 'pages.json')
+        for f in images_in(ep):
+            for b in P.get(f.name, {}).get('blocks', []):
+                if b.get('zh') and b.get('ja'):
+                    lines.append(f'{b["ja"]} => {b["zh"]}')
+    if not lines:
+        print('這部漫畫還沒有用 Claude 翻好的話，沒有東西可以整理')
+        return
+    path = series / claude_tr.GLOSSARY
+    glossary = translate.load_glossary(series)
+    model = claude_tr.load_settings().get('model') or claude_tr.DEFAULT_MODEL
+    print(f'== 整理術語表：{len(lines)} 句譯文送給 Claude {model}…')
+    client = anthropic.Anthropic(api_key=claude_tr.get_key())
+    terms, usage = claude_tr.extract_terms(client, model, series.name, lines, glossary)
+    tr = claude_tr.ClaudeTranslator.__new__(claude_tr.ClaudeTranslator)
+    tr.model = model
+    new = claude_tr.add_terms(path, terms, {claude_tr.term_key(g) for g in glossary})
+    for t in new:
+        print(f'  {t}')
+    print(f'術語表新增 {len(new)} 條，存在「{path}」，約花 ${tr.cost(usage):.3f}')
+
+
 def translate_claude(files, pages, folder, save, redo, batch):
     import anthropic
     from mtlocal import claude_tr
     todo = [f for f in files if f.name in pages and (redo or pages[f.name].get('translated') != 'claude')]
     if not todo:
         return True, 0.0
-    glossary = translate.load_glossary(folder, folder.parent)
-    tr = claude_tr.ClaudeTranslator(f'{folder.parent.name} / {folder.name}', glossary)
+    series = series_of(folder)
+    glossary = translate.load_glossary(*dict.fromkeys([folder, folder.parent, series]))
+    tr = claude_tr.ClaudeTranslator(f'{folder.parent.name} / {folder.name}', glossary,
+                                    glossary_file=series / claude_tr.GLOSSARY)
     print(f'== 翻譯（Claude {tr.model}，{len(todo)} 張）' + (f'，術語表 {len(glossary)} 條' if glossary else ''))
     # 接著上次翻：前面已經翻好的頁當上下文
     first = files.index(todo[0])
@@ -102,6 +144,9 @@ def translate_claude(files, pages, folder, save, redo, batch):
         print(f'  {f.name}：{len(items)} 段，約 ${usd:.3f}')
         for it in items:
             print(f'      [{it["id"]}] {it["original"]} → {it["text"]}')
+        for t in getattr(tr, 'new_terms', []):
+            print(f'      術語表新增：{t}')
+        tr.new_terms = []
 
     fatal = (anthropic.AuthenticationError, anthropic.PermissionDeniedError, anthropic.BadRequestError,
              anthropic.RateLimitError, anthropic.APIConnectionError)
@@ -205,6 +250,8 @@ def main():
     folder = Path(pos[0] if pos else ask_folder() or '')
     if not str(folder) or str(folder) == '.' or not folder.is_dir():
         sys.exit('沒有選資料夾')
+    if '--glossary' in argv:
+        return build_glossary(folder)
     eps = episodes_of(folder)
     if not eps:
         sys.exit(f'「{folder}」和它的子資料夾裡都沒有圖片')
