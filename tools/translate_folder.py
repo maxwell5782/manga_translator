@@ -134,7 +134,7 @@ def translate_claude(files, pages, folder, save, redo, batch):
             tr.history.append(' / '.join(zh))
 
     def boxes_of(f):
-        return [b['box'] for b in pages[f.name]['blocks'] if not b.get('extra')]
+        return [b.get('erase') or b['box'] for b in pages[f.name]['blocks'] if not b.get('extra')]
 
     def done(f, items, usd):
         claude_tr.apply_items(pages[f.name], items)

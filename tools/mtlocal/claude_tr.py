@@ -127,6 +127,23 @@ def get_key():
     return k
 
 
+def sent_size(img):
+    """送給 Claude 的圖（縮到最長邊 MAX_SIDE）的寬、高。"""
+    h, w = img.shape[:2]
+    s = min(1.0, MAX_SIDE / max(w, h))
+    return (round(w * s), round(h * s)) if s < 1 else (w, h)
+
+
+def to_normalized(items, size):
+    """Claude 用送出那張圖的像素回報框外文字的位置（比例座標很不準）；換成 0-1000，apply_items 再換回原圖。"""
+    W, H = size
+    for it in items:
+        bx = it.get('box_2d') or []
+        if len(bx) == 4 and any(bx):
+            it['box_2d'] = [round(bx[0] * 1000 / H), round(bx[1] * 1000 / W), round(bx[2] * 1000 / H), round(bx[3] * 1000 / W)]
+    return items
+
+
 def marked_jpeg(img, boxes):
     """在圖上畫紅框和編號（跟網頁腳本的 markedBase64 一樣），縮到最長邊 1568，回傳 base64 JPEG。"""
     h, w = img.shape[:2]
@@ -150,7 +167,7 @@ def marked_jpeg(img, boxes):
     return base64.standard_b64encode(buf.tobytes()).decode('ascii')
 
 
-def build_prompt(title, history, glossary):
+def build_prompt(title, history, glossary, size=(1000, 1000)):
     ctx = '\n---\n'.join(history[-3:])
     lines = [
         'You are translating one page of a Japanese manga into Traditional Chinese as used in Taiwan (繁體中文、台灣用語).',
@@ -160,11 +177,14 @@ def build_prompt(title, history, glossary):
         'The red marks are not part of the manga: ignore them when reading.',
         'For each piece of text return, in this order:',
         '- id: the number of the red outline around this text, or 0 if the text has no numbered outline. Read the number carefully.',
-        '- box_2d: only when id is 0, [ymin, xmin, ymax, xmax] normalized to 0-1000 covering all of that text; when id is not 0, use [0, 0, 0, 0].',
+        f'- box_2d: when id is 0 (or for balloons sharing one outline, see below), [ymin, xmin, ymax, xmax] in pixels of this image, which is {size[0]} px wide and {size[1]} px tall, '
+        'tightly covering all of that text; otherwise use [0, 0, 0, 0].',
         '- original: the Japanese text exactly as written (without furigana).',
         "- text: a natural, fluent translation that keeps each character's tone and is about as long as the original. Do not add explanations.",
         'One item per balloon or box: never split one balloon into several items, and never merge two balloons into one item. '
-        'Two different items must never use the same id.',
+        'Two different items must never use the same id, with one exception: if one red outline covers two or more '
+        'separate balloons, give one item per balloon, each with that same id, and for those items also fill in box_2d '
+        'for that balloon\'s text.',
         'Text written outside any balloon (inner monologue floating on the background, side notes) is its own separate item: '
         'never combine it with a nearby balloon, even when the same character says both.',
         'The translation must be entirely Traditional Chinese with no Japanese kana at all (e.g. translate えっ as 咦, あら as 哎呀).',
@@ -206,8 +226,8 @@ class ClaudeTranslator:
         return usd * (0.5 if batch else 1.0)
 
     # ---- 一次請求的內容 ----
-    def params(self, b64, with_history=True):
-        prompt = build_prompt(self.title, self.history if with_history else [], self.glossary)
+    def params(self, b64, size, with_history=True):
+        prompt = build_prompt(self.title, self.history if with_history else [], self.glossary, size)
         return dict(
             model=self.model,
             max_tokens=16000,
@@ -266,8 +286,10 @@ class ClaudeTranslator:
 
     def translate_page(self, img, boxes):
         """即時翻一頁。回傳 (items, 美金)。"""
-        msg = self._create(**self.params(marked_jpeg(img, boxes)))
+        size = sent_size(img)
+        msg = self._create(**self.params(marked_jpeg(img, boxes), size))
         items, terms = self.parse(msg)
+        to_normalized(items, size)
         self.new_terms = self.learn(terms)
         usd = self.cost(msg.usage) + self.fix_kana(items)
         self.spent += usd
@@ -278,7 +300,8 @@ class ClaudeTranslator:
         """批次翻多頁（半價，但各頁同時翻，沒有前幾頁的上下文）。pages：[(custom_id, img, boxes)]。回傳 {custom_id: (items, 美金) 或 Exception}。"""
         from anthropic.types.message_create_params import MessageCreateParamsNonStreaming
         from anthropic.types.messages.batch_create_params import Request
-        reqs = [Request(custom_id=cid, params=MessageCreateParamsNonStreaming(**self.params(marked_jpeg(img, boxes), with_history=False)))
+        sizes = {cid: sent_size(img) for cid, img, _ in pages}
+        reqs = [Request(custom_id=cid, params=MessageCreateParamsNonStreaming(**self.params(marked_jpeg(img, boxes), sizes[cid], with_history=False)))
                 for cid, img, boxes in pages]
         batch = self.client.messages.batches.create(requests=reqs)
         self.log(f'    已送出批次 {batch.id}（{len(reqs)} 頁），通常幾分鐘到一小時內完成…')
@@ -295,6 +318,7 @@ class ClaudeTranslator:
             if r.result.type == 'succeeded':
                 try:
                     items, terms = self.parse(r.result.message)
+                    to_normalized(items, sizes[r.custom_id])
                     self.learn(terms)
                     usd = self.cost(r.result.message.usage, batch=True) + self.fix_kana(items)
                     self.spent += usd
@@ -335,11 +359,46 @@ def apply_items(page, items):
     blocks = page['blocks']
     for b in blocks:
         b.pop('zh', None)
+        if b.get('erase'):  # 上次拆過：框換回原本找到的
+            b['box'] = b.pop('erase')
+
+    def box_of(it):
+        bx = it.get('box_2d') or []
+        if len(bx) == 4 and bx[2] > bx[0] and bx[3] > bx[1]:
+            y0, x0, y1, x1 = (min(1000, max(0, v)) for v in bx)
+            return [x0 * W / 1000, y0 * H / 1000, (x1 - x0) * W / 1000, (y1 - y0) * H / 1000]
+        return None
+
+    # 一個框裡有好幾個對話框、Claude 分開回報各自的位置：拆成一個對話框一段
+    texts = [it for it in items if (it.get('text') or '').strip()]
+    count = {}
+    for it in texts:
+        count[int(it.get('id') or 0)] = count.get(int(it.get('id') or 0), 0) + 1
+    first = set()
+    for it in texts:
+        i = int(it.get('id') or 0)
+        if not (1 <= i <= len(blocks)) or count[i] < 2:
+            continue
+        group = [x for x in texts if int(x.get('id') or 0) == i]
+        if not all(box_of(x) for x in group):
+            continue  # 沒給位置：照舊合併成一段
+        it['split'] = True
+        if i not in first:
+            first.add(i)
+            it['first'] = True
     for it in items:
         text = (it.get('text') or '').strip()
         if not text:
             continue
         i = int(it.get('id') or 0)
+        if it.pop('split', False):
+            b = blocks[i - 1]
+            if it.pop('first', False):  # 第一段：用它自己的位置，擦字範圍還是整個原本的框
+                b['erase'] = b.get('erase') or list(b['box'])
+                b['box'], b['zh'], b['ja'] = box_of(it), text, it.get('original', '')
+            else:
+                blocks.append({'box': box_of(it), 'ja': it.get('original', ''), 'zh': text, 'extra': True, 'split': True})
+            continue
         if 1 <= i <= len(blocks):
             b = blocks[i - 1]
             if b.get('zh'):  # 同一個框有兩段：合併

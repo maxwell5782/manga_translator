@@ -31,12 +31,14 @@ def regions_of(img, mask, blocks):
     H, W = mask.shape
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     owner = np.full(mask.shape, -1, np.int32)
-    order = sorted(range(len(blocks)), key=lambda k: -blocks[k]['box'][2] * blocks[k]['box'][3])
+    # 擦的範圍：一般是框本身；一個框被拆成幾個對話框時（erase），第一段負責擦整個原本的框
+    area = lambda b: b.get('erase') or b['box']  # noqa: E731
+    order = sorted(range(len(blocks)), key=lambda k: -area(blocks[k])[2] * area(blocks[k])[3])
     for k in order:  # 大的先放，小的後放蓋過去
         b = blocks[k]
         if b.get('extra') and not light_background(gray, mask, b['box']):
             continue
-        x, y, w, h = b['box']
+        x, y, w, h = area(b)
         x0, y0 = max(0, int(x) - 3), max(0, int(y) - 3)
         x1, y1 = min(W, int(x + w) + 4), min(H, int(y + h) + 4)
         owner[y0:y1, x0:x1] = k
