@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         漫畫 AI 翻譯（Gemini）
 // @namespace    manga-ai-translate
-// @version      3.1.0
+// @version      3.1.1
 // @description  把漫畫圖片裡的日文翻成繁體中文，直接蓋在對話框上；也能把整話的圖依漫畫名稱存到電腦
 // ↓ 只在這些網站執行。要加網站：照同樣格式多加一行 @match（*. 開頭代表也包含子網域），再把上面的 @version 加 1
 // @match        *://*.zerosumonline.com/*
@@ -1578,7 +1578,7 @@ function mtShowError(msg) {
   }
   function extOf(blob, el) {
     if (IMG_EXT[blob.type]) return IMG_EXT[blob.type];
-    const m = (srcOf(el) || lazySrc(el) || '').match(/\.(jpe?g|png|webp|gif|avif|bmp)(?:$|[?#])/i);
+    const m = (typeof el === 'string' ? el : srcOf(el) || lazySrc(el) || '').match(/\.(jpe?g|png|webp|gif|avif|bmp)(?:$|[?#])/i);
     return m ? m[1].toLowerCase().replace('jpeg', 'jpg') : 'jpg';
   }
 
@@ -1680,6 +1680,35 @@ function mtShowError(msg) {
     return h;
   }
 
+  // 翻頁式閱讀器一次只把目前這頁和前後幾頁放在網頁上，從畫面上找不到整話：
+  // 這些網站照圖片網址的規則直接列出每一頁
+  const SITE_PAGES = [
+    { // ゼロサムオンライン：contents.zerosumonline.com/chapter_page/<話的編號>/<頁>.webp
+      host: /(^|\.)zerosumonline\.com$/,
+      pattern: /^(https:\/\/contents\.zerosumonline\.com\/chapter_page\/\d+\/)\d+(\.\w+)/,
+    },
+  ];
+  async function sitePages() {
+    const site = SITE_PAGES.find((s) => s.host.test(location.hostname));
+    if (!site) return null;
+    const seen = [...performance.getEntriesByType('resource').map((e) => e.name), ...[...document.images].map((i) => i.src)];
+    const hit = seen.map((u) => u.match(site.pattern)).find(Boolean);
+    if (!hit) return null;
+    const url = (n) => hit[1] + n + hit[2];
+    const has = async (n) => {
+      try { return (await fetch(url(n), { method: 'HEAD' })).ok; } catch (_) { return false; }
+    };
+    if (!(await has(1))) return null;
+    // 1、2、4、8… 找到超過的頁，再對半找最後一頁
+    let lo = 1, hi = 2;
+    while (hi <= 4096 && (await has(hi))) { lo = hi; hi *= 2; }
+    while (hi - lo > 1) {
+      const m = (lo + hi) >> 1;
+      if (await has(m)) lo = m; else hi = m;
+    }
+    return Array.from({ length: lo }, (_, i) => url(i + 1));
+  }
+
   const saving = { on: false, stop: false };
   async function onSave() {
     if (saving.on) {
@@ -1687,8 +1716,6 @@ function mtShowError(msg) {
       toast('停止存圖…', 2000);
       return;
     }
-    const pages = allPages(false);
-    if (!pages.length) return toast('畫面上找不到漫畫圖片');
     // 先處理資料夾權限：要在按下按鈕後幾秒內問，不然瀏覽器不讓問
     let root = null;
     if (cfg.saveMode === 'folder') {
@@ -1701,6 +1728,9 @@ function mtShowError(msg) {
     }
     const path = await askSavePath();
     if (!path) return;
+    toast('找這一話的每一頁…', 60000);
+    const pages = (await sitePages()) || allPages(false);
+    if (!pages.length) return toast('畫面上找不到漫畫圖片');
 
     saving.on = true;
     saving.stop = false;
@@ -1717,7 +1747,7 @@ function mtShowError(msg) {
         while (next < pages.length && !saving.stop) {
           const i = next++;
           try {
-            const blob = await pageBlob(pages[i]);
+            const blob = typeof pages[i] === 'string' ? await gmFetchBlob(pages[i]) : await pageBlob(pages[i]);
             // 檔名＝話數-頁數（第1話第1頁 → 1-01.jpg），檔案混在一起也分得出來
             const name = `${chap ? chap + '-' : ''}${String(i + 1).padStart(pad, '0')}.${extOf(blob, pages[i])}`;
             if (dir) {
